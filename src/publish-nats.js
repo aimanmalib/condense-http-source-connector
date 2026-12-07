@@ -81,9 +81,13 @@ const TOO_LARGE = (err) => /max_payload/i.test(err?.message || "") || err?.code 
 export async function publishRecords(js, headers, records, nats, { deadline = Infinity, limits = {} } = {}) {
   const messages = records.map((r) => message(headers, r, nats));
   const sizes = messages.map((h, i) => h.encode().length + records[i].value.length);
-  const rejected = sizes.flatMap((n, i) => ((limits.maxPayload > 0 && n > limits.maxPayload) || (limits.maxMsgSize > 0 && n > limits.maxMsgSize) ? [i] : []));
+  const overPayload = (n) => limits.maxPayload > 0 && n > limits.maxPayload;
+  const rejected = sizes.flatMap((n, i) => (overPayload(n) || (limits.maxMsgSize > 0 && n > limits.maxMsgSize) ? [i] : []));
   if (rejected.length) {
-    throw new SendError(`NATS: record(s) ${rejected.join(", ")} larger than max_payload ${limits.maxPayload} or the stream's max_msg_size ${limits.maxMsgSize}`, 0, { tooLarge: true, rejected });
+    const err = new SendError(`NATS: record(s) ${rejected.join(", ")} larger than max_payload ${limits.maxPayload} or the stream's max_msg_size ${limits.maxMsgSize}`, 0, { tooLarge: true, rejected });
+    // Refused only because of the stream's limit, which an operator may have just raised: worth reading it again.
+    err.byStream = !rejected.some((i) => overPayload(sizes[i]));
+    throw err;
   }
   let duplicates = 0;
   for (let i = 0; i < records.length; i += WINDOW) {
@@ -115,10 +119,18 @@ export async function publishRecords(js, headers, records, nats, { deadline = In
 
 // The driver's send: while the connection is down the client would buffer a publish and send it after a reconnect,
 // possibly long after the request was answered 503; refusing at once avoids adding to that. `timeoutMs` is the deadline
-// of the whole call.
-export const natsSender = (js, headers, nats, isUp, limits = () => ({}), timeoutMs = Infinity) => async (records) => {
+// of the whole call. When the size check refuses a record only because of the stream's max_msg_size, the stream is read
+// again (`refresh`) and the check repeated once, so a limit an operator just raised does not give stale refusals.
+export const natsSender = (js, headers, nats, isUp, limits = () => ({}), timeoutMs = Infinity, refresh = null) => async (records) => {
   if (!isUp()) throw new SendError("NATS connection is down", 0);
-  return publishRecords(js, headers, records, nats, { deadline: Date.now() + timeoutMs, limits: limits() });
+  const deadline = Date.now() + timeoutMs;
+  try {
+    return await publishRecords(js, headers, records, nats, { deadline, limits: limits() });
+  } catch (err) {
+    if (!err.byStream || !refresh) throw err;
+    await refresh();
+    return publishRecords(js, headers, records, nats, { deadline, limits: limits() });
+  }
 };
 
 // Errors that waiting will not fix: they need a person (credentials, permissions).
@@ -146,6 +158,12 @@ export async function natsDriver({ cfg, log, metrics, signal }) {
   metrics.up = true;
   log(`publishing to ${nats.subject}${cfg.keyField ? ".<key>" : ""} on stream ${nats.stream} at ${nats.servers.join(", ")} (duplicate window ${Number(stream.config.duplicate_window) / 1e9} s)`);
 
+  // The limits a record must fit: the server's max_payload (from the server's INFO, current after a reconnect) and the
+  // stream's max_msg_size (read at start and again after every reconnect).
+  let maxMsgSize = stream.config.max_msg_size ?? -1;
+  const limits = () => ({ maxPayload: nc.info?.max_payload ?? 0, maxMsgSize });
+  const refresh = () => jsm.streams.info(nats.stream).then((info) => (maxMsgSize = info.config.max_msg_size ?? -1), () => undefined);
+
   (async () => {
     for await (const s of nc.status()) {
       if (s.type === "disconnect") {
@@ -154,17 +172,13 @@ export async function natsDriver({ cfg, log, metrics, signal }) {
       } else if (s.type === "reconnect") {
         up = metrics.up = true;
         log("NATS connection is back");
-        jsm.streams.info(nats.stream).then((info) => (maxMsgSize = info.config.max_msg_size ?? -1), () => undefined);
+        refresh();
       }
     }
   })().catch(() => undefined);
   nc.closed().then(() => (up = metrics.up = false));
 
-  // The limits a record must fit: the server's max_payload (from the server's INFO, current after a reconnect) and the
-  // stream's max_msg_size (read at start and again after every reconnect).
-  let maxMsgSize = stream.config.max_msg_size ?? -1;
-  const limits = () => ({ maxPayload: nc.info?.max_payload ?? 0, maxMsgSize });
-  const send = natsSender(js, headers, nats, () => up, limits, publish.timeoutMs);
+  const send = natsSender(js, headers, nats, () => up, limits, publish.timeoutMs, refresh);
 
   return {
     send,

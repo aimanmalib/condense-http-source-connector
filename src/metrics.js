@@ -16,7 +16,7 @@ export class Metrics {
     this.polls = new Map(); // ok | not_modified | failed -> count
     this.droppedByReason = new Map(); // reason -> records
     this.publishFailures = 0;
-    this.kafkaSends = 0; // produce calls to Kafka; with group commit, fewer than requests
+    this.kafkaSends = 0; // produce calls to Kafka: one per chunk
     this.lastPublish = 0;
   }
 
@@ -55,7 +55,7 @@ export class Metrics {
     counter("requests_total", "Webhook answers by HTTP status.", this.requests, "status");
     counter("polls_total", "Polls by outcome.", this.polls, "outcome");
     out.push(`# HELP ${P}_publish_failures_total Requests or polls whose records could not all be stored after every retry.`, `# TYPE ${P}_publish_failures_total counter`, `${P}_publish_failures_total ${this.publishFailures}`);
-    out.push(`# HELP ${P}_kafka_sends_total Produce calls to Kafka (requests sent together count once; a split counts each half).`, `# TYPE ${P}_kafka_sends_total counter`, `${P}_kafka_sends_total ${this.kafkaSends}`);
+    out.push(`# HELP ${P}_kafka_sends_total Produce calls to Kafka (one per chunk of a request, halves of a refused chunk included).`, `# TYPE ${P}_kafka_sends_total counter`, `${P}_kafka_sends_total ${this.kafkaSends}`);
     gauge("last_publish_timestamp_seconds", "Unix time of the last successful publish.", this.lastPublish);
     return out.join("\n") + "\n";
   }

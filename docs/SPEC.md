@@ -34,8 +34,9 @@ Same names and values as the Condense NATS connectors (`condense-io/nats-kafka-s
 - Every publish waits for the stream's PubAck, sets `Nats-Expected-Stream`, and carries a `Nats-Msg-Id` (§4) so a retried
   request lands on the copies already stored (within the stream's duplicate window).
 - Before anything of a request is published, every record's encoded size (payload + headers) is checked against the
-  server's `max_payload` and the stream's `max_msg_size` (read at start and after every reconnect); a record too large
-  fails the request with nothing stored (§2 answers 422).
+  server's `max_payload` and the stream's `max_msg_size` (read at start, after every reconnect, and again before a
+  refusal by it); when the check refuses a record, nothing of the request has been published (§2 answers 422). A limit
+  lowered while running can still refuse a record in the middle of a request: 422 with the records before it stored.
 - A publish that fails is retried `PUBLISH_RETRIES` times (default 1) with backoff (`PUBLISH_BACKOFF_MS`, default 500,
   doubling) inside the request; `PUBLISH_TIMEOUT_MS` (default 4000) is the deadline of one attempt for the whole request.
   Then the request fails as a whole (§2 answers 503; §3 keeps the batch for the next poll).
@@ -45,9 +46,10 @@ Same names and values as the Condense NATS connectors (`condense-io/nats-kafka-s
 `KAFKA_BROKERS` (alias `KAFKA_BOOTSTRAP_SERVERS`), `OUTPUT_TOPIC` (alias `KAFKA_TOPIC`; `OUTPUT_TOPIC` is the name the
 Condense Scania connector uses), `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_SASL_MECHANISM` (`scram-sha-512` default,
 `scram-sha-256`, `plain`), `KAFKA_SSL`, `KAFKA_CLIENT_ID`. Producer: `acks=-1`, not idempotent (Deviations 2), no
-kafkajs retries; one send at a time with group commit (requests that arrive during a send go out together in the next
-one, each answered when that send is); a send refused as too large (`MESSAGE_TOO_LARGE`) is split in halves until the
-refused record is alone, the others stored; the answer is waited for. The record key is the `KEY_FIELD` value (as text) or null. The topic must exist;
+kafkajs retries. Each request sends its own records in consecutive chunks of at most `KAFKA_BATCH_BYTES` estimated bytes
+(default 900000), one after another, in order; requests run side by side. A chunk refused as too large
+(`MESSAGE_TOO_LARGE`) is halved when it holds several records; when it holds one, that record is too large (§2: 422),
+the chunks before it stored, nothing after it sent. The answer of every chunk is waited for. The record key is the `KEY_FIELD` value (as text) or null. The topic must exist;
 at start the connector waits for it (up to `STARTUP_TIMEOUT_S`, default 600) and stops at once on an authorization error.
 Kafka has no stream-side dedup: each record carries the headers of §4 so a consumer can drop copies.
 
@@ -57,7 +59,8 @@ An HTTP server on `PORT` (default 8080), all interfaces.
 
 - `POST <WEBHOOK_PATH>` (default `/`) is the only route that takes data. Other methods on it → 405 with `Allow: POST`;
   other paths → 404. `GET /healthz` → 200 while the process runs; `GET /readyz` → 200 only while the broker connection is
-  up, else 503. Neither needs authentication and neither reveals settings.
+  up, else 503; on Kafka "up" means the last chunk send succeeded or the topic's metadata was answered, since kafkajs
+  reports no lost connection while nothing is sent. Neither needs authentication and neither reveals settings.
 - **Authentication.** At least one of:
   - `WEBHOOK_TOKEN`: the request must carry `Authorization: Bearer <token>`; compared in constant time.
   - `HMAC_SECRET`: the request must carry the sink's signature (`SIGNATURE_HEADER`, default `x-signature`,
@@ -85,7 +88,8 @@ An HTTP server on `PORT` (default 8080), all interfaces.
   `Retry-After: 1`; `MAX_CONNECTIONS` open connections (default 0 = no cap); headers and body that do not arrive within
   `REQUEST_TIMEOUT_MS` (default 10000) → 408. An empty body, or zero records → 400.
 - **Answer.** 200 `{"accepted":<n>}` only after the broker stored all n records. A record the broker will never take
-  (too large) → 422 naming its index (NATS: nothing of the request stored; Kafka: the others stored). Broker down,
+  (too large) → 422 naming its index (NATS: nothing of the request published when the size check refused it; Kafka:
+  the chunks before it stored). Broker down,
   publish failed or timed out → 503 with `Retry-After: 5` and nothing promised (some records of the request may already
   be stored; the sender's retry with the same idempotency key lands on them on NATS, §4). Shutting down → 503.
 - **Record headers** added by the connector: `Http-Source` (`webhook`), `Http-Received-At` (RFC 3339), `Http-Content-Type`
@@ -110,8 +114,10 @@ Calls `POLL_URL` every `POLL_INTERVAL` (Go-style duration, default `30s`, minimu
   contents holds at most `POLL_REMEMBER` ids (default 100000, oldest forgotten first) and is lost on restart: after a
   restart every record is published once more (at-least-once; on NATS the `Nats-Msg-Id` absorbs it inside the
   duplicate window).
-- A record is remembered as published only after the broker stored it. A poll whose publish fails is retried on the
-  next tick with the same records; ticks never overlap (a slow poll delays the next one, it does not run beside it).
+- A response is published in slices of `POLL_SLICE_RECORDS` (default 1000), each its own publish with its own deadline
+  and retries. A record is remembered as published only after its slice was stored. When a slice fails, exactly the
+  records of the response not yet stored are held and published first on the next tick, before the API is called
+  again; ticks never overlap (a slow poll delays the next one, it does not run beside it).
 - Failures of the API (no answer, 5xx, 429) back off: the interval doubles up to `POLL_MAX_BACKOFF` (default `5m`),
   honouring `Retry-After`, and returns to `POLL_INTERVAL` after the first success. 401/403 are logged with the hint to
   fix the credentials and keep being retried at the backed-off pace (a token may be rotated in place).
@@ -173,15 +179,18 @@ Real departures from the contract as first written, with the reason. Text above 
 metrics, the both-brokers rule) has been corrected in place.
 
 1. **Settings added**: `PUBLISH_BACKOFF_MS`, `PUBLISH_TIMEOUT_MS`, `POLL_MAX_BYTES` (a poll response is otherwise
-   unbounded memory), `METRICS_HOST`, `MAX_READING`, `MAX_CONNECTIONS`, `TARGET_BROKER`. A setting of the other mode is
+   unbounded memory), `POLL_SLICE_RECORDS`, `KAFKA_BATCH_BYTES`, `METRICS_HOST`, `MAX_READING`, `MAX_CONNECTIONS`,
+   `TARGET_BROKER`. Every time and size setting has an upper bound (times at most 1 h, the start-up wait 7 days) so no
+   timer can overflow; so has the longest wait between retries, `PUBLISH_BACKOFF_MS` x 2^(`PUBLISH_RETRIES` - 1). A setting of the other mode is
    refused. `NATS_TLS_INSECURE_SKIP_VERIFY=true` and a `NATS_URL` with credentials are refused, as in the sink.
 2. **Kafka producer is not idempotent** (first written: "idempotent"), as a precaution. Reading kafkajs 2.2.4
    (`src/producer/sendMessages.js` and its EOS manager) shows the idempotent producer moving a partition's sequence
    number forward before a produce and back on any error, also after a timeout where the broker may have written the
    batch; a later batch could then be acknowledged as a duplicate and never stored (a 200 for a lost record). This was
-   NOT reproduced against Kafka 3.9.1: e2e step 15 with idempotence turned back on (mutation f) stays green. The cost of
-   the precaution: a retried send can store copies (at most `PUBLISH_RETRIES + 1` per record, kafkajs retries off),
-   marked with `Http-Dedup-Id` when the sender used an idempotency key.
+   NOT reproduced against Kafka 3.9.1: with `idempotent: true` (which kafkajs only allows with at least one retry of its
+   own; mutation f) e2e steps 14 and 15 stay green. The cost of the precaution: a chunk that failed or timed out may
+   have been stored (whole, or on some partitions) and a retry sends it again, so copies are possible after a 503 or a
+   retry inside a 200; every copy carries the same `Http-Dedup-Id` when the sender used an idempotency key.
 3. **Webhook dedup id includes the record bytes** (§4): `sha256(key)-index` let a reused key with a different body be
    answered 200 while NATS dropped it as a duplicate.
 4. **Authentication before the body.** With both `WEBHOOK_TOKEN` and `HMAC_SECRET`, a wrong token (checked before the
@@ -197,7 +206,7 @@ metrics, the both-brokers rule) has been corrected in place.
    the worst-case answer, 2 x 4000 + 500 = 8.5 s, stays under the sink's 10 s HTTP timeout.
 8. **ndjson**: only lines that are empty or hold spaces, tabs and CRs are skipped (first written: "non-empty line").
 9. **`MODE=poll` also serves `/healthz` and `/readyz` on `PORT`.**
-10. **Poll, broker failure**: the batch is held and published first on the next tick at `POLL_INTERVAL` (no backoff);
+10. **Poll, broker failure**: what is not yet stored is held and published first on the next tick at `POLL_INTERVAL` (no backoff);
     the API is not called while it is held. Backoff (§3) applies to API failures and to an unusable response. A record
     the broker will never take is dropped, logged and counted so the rest and polling go on (under `POLL_EMIT=changed`
     its content is remembered, so it is not refused again every poll). A held batch is lost at shutdown; the number is
@@ -206,7 +215,8 @@ metrics, the both-brokers rule) has been corrected in place.
     occurrence.
 12. **`Retry-After` is honoured up to one day** when it is longer than the current backoff (§3 sets no cap).
 13. **`Http-Record-Id`** is percent-encoded when the id is not printable ASCII (a NATS header cannot carry line breaks).
-14. **Kafka `/readyz`** turns 503 only after a send failed: kafkajs reports no lost connection while nothing is sent.
+14. **Kafka `/readyz`** turns 503 when a chunk send failed or ran past its request's deadline, and 200 again on the next
+    stored chunk or answered metadata request: kafkajs reports no lost connection while nothing is sent.
 15. **Shutdown drain time limit**, a precaution: closing the broker connection gets what is left of
     `SHUTDOWN_GRACE_MS` (at least 1 s), then closes without draining. A drain hanging on a NATS server that is down was
     NOT reproduced (e2e step 12 stays green without the limit, mutation g).

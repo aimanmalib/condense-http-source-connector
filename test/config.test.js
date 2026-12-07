@@ -90,6 +90,29 @@ test("two names for one setting with different values are refused", () => {
   assert.equal(loadConfig({ ...kafka, KAFKA_BOOTSTRAP_SERVERS: "b1:9092", KAFKA_TOPIC: "fleet-in" }).kafka.topic, "fleet-in");
 });
 
+test("alias pairs are compared as trimmed lists; under TARGET_BROKER the unused broker's conflicting aliases only warn", () => {
+  const same = loadConfig({ KAFKA_BROKERS: "a:9092,b:9092", KAFKA_BOOTSTRAP_SERVERS: " a:9092, b:9092 ", OUTPUT_TOPIC: "t", KAFKA_TOPIC: " t ", WEBHOOK_TOKEN: TOKEN });
+  assert.deepEqual(same.kafka.brokers, ["a:9092", "b:9092"]);
+  const ignored = loadConfig({ ...nats, KAFKA_BROKERS: "a:9092", KAFKA_BOOTSTRAP_SERVERS: "b:9092", OUTPUT_TOPIC: "t", KAFKA_TOPIC: "u", TARGET_BROKER: "nats" });
+  assert.equal(ignored.output, "nats");
+  assert.equal(ignored.warnings.length, 4);
+});
+
+test("time and size settings have upper bounds, so no timer can overflow", () => {
+  for (const [name, value] of [["PUBLISH_TIMEOUT_MS", "3600001"], ["REQUEST_TIMEOUT_MS", "3000000000"], ["SHUTDOWN_GRACE_MS", "3600001"], ["PUBLISH_BACKOFF_MS", "3600001"], ["STARTUP_TIMEOUT_S", "604801"], ["SIGNATURE_MAX_AGE_S", "86401"], ["MAX_RECORDS_PER_REQUEST", "1000001"]]) {
+    refused({ ...nats, [name]: value }, new RegExp(name));
+  }
+  refused({ ...nats, PUBLISH_RETRIES: "40" }, /longest wait between retries/);
+  refused({ ...nats, PUBLISH_RETRIES: "14", PUBLISH_BACKOFF_MS: "500" }, /longest wait between retries/);
+  assert.equal(loadConfig({ ...nats, PUBLISH_RETRIES: "13", PUBLISH_BACKOFF_MS: "500" }).publish.retries, 13);
+  refused({ ...poll, POLL_INTERVAL: "2h" }, /POLL_INTERVAL must be at most 60 min/);
+  refused({ ...poll, HTTP_TIMEOUT_MS: "3600001" }, /HTTP_TIMEOUT_MS/);
+  refused({ ...poll, POLL_SLICE_RECORDS: "0" }, /POLL_SLICE_RECORDS/);
+  refused({ ...kafka, KAFKA_BATCH_BYTES: "100" }, /KAFKA_BATCH_BYTES/);
+  assert.equal(loadConfig(kafka).kafka.batchBytes, 900000);
+  assert.equal(loadConfig(poll).poll.sliceRecords, 1000);
+});
+
 test("NATS_URL with credentials is refused without repeating the value", () => {
   assert.throws(() => loadConfig({ ...nats, NATS_URL: "nats://alice:hunter2@n1:4222" }), (err) => /cannot carry a user name/.test(err.message) && !err.message.includes("hunter2"));
 });

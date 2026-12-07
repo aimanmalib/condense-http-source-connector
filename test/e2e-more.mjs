@@ -7,8 +7,8 @@
 //   13 bridge (sink → source → NATS) with the source SIGKILLed mid-traffic: nothing lost, nothing doubled
 //   14 Kafka broker down and up: 503 in bounded time, the same requests → 200, every record there, every copy marked
 //   15 the broker's answers are dropped (iptables) while it keeps writing: every record answered 200 is in the topic,
-//      and a request answered 503 left at most PUBLISH_RETRIES + 1 copies. It does not detect the kafkajs idempotence
-//      hazard (src/publish-kafka.js): with idempotence on, it passes too.
+//      and every copy of a record carries the same Http-Dedup-Id; copy counts are printed, not bounded. It does not
+//      detect the kafkajs idempotence hazard (src/publish-kafka.js): with idempotence on, it passes too.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { webhookDedupId } from "../src/dedup.js";
@@ -174,14 +174,14 @@ export async function moreSteps(ctx) {
     const t = await topic(15);
     const c = connector({ KAFKA_BROKERS: brokers, OUTPUT_TOPIC: t, WEBHOOK_TOKEN: TOKEN, PUBLISH_RETRIES: "0", PUBLISH_TIMEOUT_MS: "2000" });
     await c.ready();
-    const one = (name) => post(`${c.url}/`, `{"step":15,"name":"${name}"}`, { ...auth, ...json });
+    const one = (name) => post(`${c.url}/`, `{"step":15,"name":"${name}"}`, { ...auth, ...json, "idempotency-key": `k15-${name}` });
     const answers = { r1: (await one("r1")).status };
     // Broker answers are dropped: the broker receives and writes the batch, the connector never hears back.
     const rule = ["INPUT", "-p", "tcp", "--sport", "9092", "-j", "DROP"];
     iptables("-I", ...rule);
     try {
       answers.r2 = (await one("r2")).status;
-      await sleep(12000); // kafkajs gives up on its own retries of r2
+      await sleep(12000); // the connection stays broken for a while; kafkajs's own retries are off
     } finally {
       iptables("-D", ...rule);
     }
@@ -199,10 +199,12 @@ export async function moreSteps(ctx) {
     const lost = accepted.filter((n) => !names.includes(n));
     assert.deepEqual(lost, [], `15: answered 200 but not in the topic: ${lost.join(", ")} (topic holds ${names.join(", ")})`);
     assert.ok(accepted.length >= 3, "15: fewer than three requests were answered 200");
-    // PUBLISH_RETRIES=0 here: a request answered 503 may have been stored, at most once.
+    // A request answered 503 may have been stored, and a retry may add copies: every copy is marked the same way.
     const copies = Object.fromEntries(Object.keys(answers).map((n) => [n, names.filter((x) => x === n).length]));
-    const over = Object.entries(copies).filter(([, k]) => k > 1);
-    assert.deepEqual(over, [], `15: more than PUBLISH_RETRIES + 1 = 1 copy: ${JSON.stringify(copies)}`);
-    console.log(`15 ok: answers ${JSON.stringify(answers)}; copies in the topic ${JSON.stringify(copies)}: every record answered 200 is there, none has more than PUBLISH_RETRIES + 1 = 1 copy (this step does not detect the idempotence hazard)`);
+    for (const m of got) {
+      const name = JSON.parse(m.value.toString()).name;
+      assert.equal(kafkaHeader(m, "Http-Dedup-Id"), webhookDedupId(`k15-${name}`, 0, Buffer.from(`{"step":15,"name":"${name}"}`)), `15: a copy of ${name} without its Http-Dedup-Id`);
+    }
+    console.log(`15 ok: answers ${JSON.stringify(answers)}; copies in the topic ${JSON.stringify(copies)}: every record answered 200 is there, every copy carries its record's Http-Dedup-Id (this step does not detect the idempotence hazard)`);
   }
 }

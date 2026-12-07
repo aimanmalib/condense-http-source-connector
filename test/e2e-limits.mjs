@@ -1,10 +1,13 @@
 // End-to-end steps 16-20 (see test/e2e.mjs for how to run them): records too large for the broker, connection floods
-// and Kafka group commit. `ctx` carries the clients and helpers of e2e.mjs.
-//   16 a 1 MiB ndjson body of small records to Kafka with default limits → 200, every record stored (split sends)
+// and Kafka chunking and slicing. `ctx` carries the clients and helpers of e2e.mjs.
+//   16 a 1 MiB ndjson body of small records to a 3-partition topic with default limits → 200, every record stored
+//      (chunks of KAFKA_BATCH_BYTES)
 //   17 NATS, one record over the stream's max_msg_size in the middle of a request → 422 naming it, nothing stored
 //   18 bridge (sink → source → NATS) with one oversized record: the sink drops exactly that record, the rest arrive once
 //   19 300 idle and 100 slow-header connections held open: 50 signed requests all → 200
-//   20 200 concurrent one-record requests to Kafka → all 200; how many produce calls that took (group commit)
+//   20 200 concurrent one-record requests to Kafka → all 200
+//   21 32 concurrent 1 MiB bodies to Kafka → all 200, every record there
+//   22 poll of a 5 MB response (50,000 records) to Kafka in slices of 1000 → every record once, the API polled again
 import assert from "node:assert/strict";
 import net from "node:net";
 import { spawn } from "node:child_process";
@@ -18,9 +21,9 @@ export async function limitSteps(ctx) {
   const nd = { "content-type": "application/x-ndjson" };
 
   if (steps.includes(16)) {
-    const t = await topic(16);
+    const t = await topic(16, 3);
     const metricsPort = String(freePort());
-    const c = connector({ KAFKA_BROKERS: brokers, OUTPUT_TOPIC: t, WEBHOOK_TOKEN: TOKEN, METRICS_PORT: metricsPort });
+    const c = connector({ KAFKA_BROKERS: brokers, OUTPUT_TOPIC: t, WEBHOOK_TOKEN: TOKEN, METRICS_PORT: metricsPort, KEY_FIELD: "vehicleId" });
     await c.ready();
     const line = (i) => `{"vehicleId":"V${i % 7}","seq":${i},"speed":42,"ts":1765000000000,"lat":3.1,"lon":101.6,"pad":"${"x".repeat(24)}"}`;
     const lines = [];
@@ -35,9 +38,11 @@ export async function limitSteps(ctx) {
     assert.equal(a.status, 200, `16: a 1 MiB body answered ${a.status}: ${a.body}`);
     const got = await topicMessages(kafka, t, lines.length, { ms: 120000 });
     const seqs = new Set(got.map((m) => JSON.parse(m.value.toString()).seq));
-    assert.ok(sends > 1, `16: ${sends} produce call(s): the oversized send was not split`);
+    assert.ok(sends > 1, `16: ${sends} produce call(s): the body was not sent in chunks`);
+    const partitions = new Set(got.map((m) => m.partition)).size;
+    assert.equal(partitions, 3, "16: the records did not reach all 3 partitions");
     assert.equal(seqs.size, lines.length, `16: ${lines.length - seqs.size} record(s) missing`);
-    console.log(`16 ok: a ${body.length}-byte ndjson body (${lines.length} records) to Kafka with the default message.max.bytes → 200 in ${Math.round(a.ms)} ms; ${got.length} records in the topic, all ${lines.length} there; ${sends} produce calls (the send was refused as too large and split)`);
+    console.log(`16 ok: a ${body.length}-byte ndjson body (${lines.length} records) to Kafka with the default message.max.bytes → 200 in ${Math.round(a.ms)} ms; ${got.length} records in the topic, all ${lines.length} there, on ${partitions} partitions; ${sends} produce calls (chunks of KAFKA_BATCH_BYTES)`);
   }
 
   if (steps.includes(17)) {
@@ -132,7 +137,62 @@ export async function limitSteps(ctx) {
     assert.deepEqual(bad, [], `20: answers other than 200: ${bad.join(", ")}`);
     const got = await topicMessages(kafka, t, 200);
     assert.equal(new Set(got.map((m) => JSON.parse(m.value.toString()).n)).size, 200);
-    assert.ok(sends < 200, `20: ${sends} produce calls for 200 requests (no group commit)`);
     console.log(`20 ok: 200 concurrent one-record requests to Kafka → 200/200 in ${ms} ms with ${sends} produce calls; 200 records in the topic`);
+  }
+
+  if (steps.includes(21)) {
+    const t = await topic(21, 3);
+    const metricsPort = String(freePort());
+    const c = connector({ KAFKA_BROKERS: brokers, OUTPUT_TOPIC: t, WEBHOOK_TOKEN: TOKEN, METRICS_PORT: metricsPort, KEY_FIELD: "vehicleId" });
+    await c.ready();
+    const line = (k, i) => `{"vehicleId":"V${i % 7}","req":${k},"seq":${i},"speed":42,"lat":3.1,"lon":101.6,"pad":"${"x".repeat(30)}"}`;
+    const bodies = Array.from({ length: 32 }, (_, k) => {
+      const lines = [];
+      for (let i = 0, size = 0; size + line(k, i).length + 1 <= 1048576; i++) {
+        lines.push(line(k, i));
+        size += line(k, i).length + 1;
+      }
+      return lines;
+    });
+    const t0 = Date.now();
+    const answers = await Promise.all(bodies.map((lines, k) => post(`${c.url}/`, ndjson(lines), { ...auth, ...nd, "idempotency-key": `k21-${k}` })));
+    const ms = Date.now() - t0;
+    const sends = await metric(metricsPort, "condense_http_source_kafka_sends_total");
+    await c.stop();
+    const statuses = answers.reduce((m, a) => ((m[a.status] = (m[a.status] || 0) + 1), m), {});
+    assert.deepEqual(statuses, { 200: 32 }, `21: answers ${JSON.stringify(statuses)} after ${ms} ms, ${sends} produce calls`);
+    const total = bodies.reduce((n, l) => n + l.length, 0);
+    const got = await topicMessages(kafka, t, total, { ms: 180000 });
+    const seen = new Set(got.map((m) => m.value.toString()));
+    const missing = bodies.flatMap((lines) => lines.filter((l) => !seen.has(l))).length;
+    assert.equal(missing, 0, `21: ${missing} record(s) answered 200 are not in the topic`);
+    console.log(`21 ok: 32 concurrent 1 MiB bodies (${total} records) to Kafka → 32 x 200 in ${ms} ms with ${sends} produce calls; all ${total} records in the topic (${got.length - total} extra copies)`);
+  }
+
+  if (steps.includes(22)) {
+    const t = await topic(22, 3);
+    const n = 50000;
+    const body = JSON.stringify({ data: Array.from({ length: n }, (_, i) => ({ id: `v${i}`, lat: 3.1 + i / 1e6, lon: 101.6, speed: i % 120, pad: "x".repeat(30) })) });
+    let calls = 0;
+    const api = (await import("node:http")).createServer((req, res) => {
+      calls++;
+      res.writeHead(200, { "content-type": "application/json" }).end(body);
+    });
+    await new Promise((r) => api.listen(0, "127.0.0.1", r));
+    const metricsPort = String(freePort());
+    const c = connector({ KAFKA_BROKERS: brokers, OUTPUT_TOPIC: t, MODE: "poll", POLL_URL: `http://127.0.0.1:${api.address().port}/cars`, POLL_INTERVAL: "2s", ID_FIELD: "id", RECORDS_PATH: "data", POLL_SLICE_RECORDS: "1000", PUBLISH_TIMEOUT_MS: "1000", METRICS_PORT: metricsPort });
+    await c.ready();
+    const t0 = Date.now();
+    await until("the API polled again after the response was stored", () => calls >= 2, 120000, 250);
+    const ms = Date.now() - t0;
+    const failed = await metric(metricsPort, 'condense_http_source_polls_total\\{outcome="failed"\\}');
+    await c.stop();
+    api.close();
+    const got = await topicMessages(kafka, t, n, { ms: 120000 });
+    const ids = got.map((m) => JSON.parse(m.value.toString()).id);
+    assert.equal(new Set(ids).size, n, `22: ${n - new Set(ids).size} record(s) missing`);
+    assert.equal(ids.length, n, `22: ${ids.length - n} record(s) stored twice`);
+    assert.ok(!(failed > 0), `22: ${failed} failed poll(s)`);
+    console.log(`22 ok: a ${body.length}-byte response (${n} records) polled into Kafka in slices of 1000 with PUBLISH_TIMEOUT_MS=1000: every record once, no failed poll, the API polled again ${ms} ms after the first poll`);
   }
 }

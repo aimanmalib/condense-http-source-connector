@@ -1,12 +1,11 @@
-// Apache Kafka as the output: acks=-1 (every in-sync replica), records sent in batches whose answer is waited for.
-// The producer is NOT idempotent. Reading kafkajs 2.2.4 (src/producer/sendMessages.js and the EOS manager) shows the
-// idempotent producer moving its per-partition sequence numbers forward before a produce and back on any error, also
-// after a timeout where the broker may already have written the batch; the next batch could then be acknowledged as a
-// duplicate and never stored (a 200 for a lost record). That was NOT reproduced against Kafka 3.9.1 (e2e step 15 and
-// mutation f stay green with idempotence on); turning it off is a precaution whose cost is copies: a retried send can
-// store a record again. kafkajs's own retries are off (the connector's PUBLISH_RETRIES is the only retry), so a request
-// answered 503 can leave at most PUBLISH_RETRIES + 1 copies of a record; every record carries the Http-* headers
-// (Http-Dedup-Id when there is one) so a consumer can drop them.
+// Apache Kafka as the output, acks=-1. Each request sends its own records in consecutive chunks of at most
+// KAFKA_BATCH_BYTES estimated bytes, in order; requests run side by side. PUBLISH_TIMEOUT_MS bounds one attempt of a
+// whole request; at the deadline the caller learns which prefix is stored and the retry goes on from there.
+// Not idempotent, as a precaution: kafkajs 2.2.4 (src/producer/sendMessages.js, EOS manager) moves an idempotent
+// producer's sequence numbers back after any error, also a timeout after which the broker may have written the batch,
+// so a later batch could be acked as a duplicate and lost. NOT reproduced against Kafka 3.9.1. kafkajs's own retries are
+// off. The cost is copies: a chunk that failed or timed out may be stored (whole, or on some partitions) and is sent
+// again by a retry; every copy carries the same Http-* headers (Http-Dedup-Id when there is one).
 import { SendError } from "./publish.js";
 import { untilReady } from "./startup.js";
 
@@ -18,84 +17,83 @@ export const permanentKafkaError = (err) => PERMANENT.test(err?.type || "") || /
 // both KafkaJSProtocolError type MESSAGE_TOO_LARGE (code 10), not retriable.
 const TOO_LARGE = /MESSAGE_TOO_LARGE/;
 
-const sendError = (err) => {
-  const why = err?.type || err?.message || String(err);
-  return Object.assign(new SendError(`Kafka: ${why}`, 0), { tooLarge: TOO_LARGE.test(why) });
-};
+// Estimated bytes of one record in a Kafka record batch: value, key, header names and values, plus per-record
+// overhead. Measured with kafkajs's encoder (a unit test checks it): a record adds 8 to 10 bytes over its content without
+// headers and about 2.3 more per header, a batch about 61; the estimate takes 16 + 4 per header and 100 per chunk.
+export const RECORD_OVERHEAD = 16;
+export const HEADER_OVERHEAD = 4;
+export const CHUNK_OVERHEAD = 100;
+export function estimateBytes(r) {
+  let n = r.value.length + (r.key === null ? 0 : Buffer.byteLength(r.key)) + RECORD_OVERHEAD;
+  for (const [name, value] of r.headers) n += Buffer.byteLength(name) + Buffer.byteLength(value) + HEADER_OVERHEAD;
+  return n;
+}
 
-// Sends records for many callers (requests) through one `produce(records)` at a time, with group commit: requests that
-// arrive while a send is in flight are merged into ONE next send, all their records in arrival order, and each request
-// is answered when that send is. A send the broker refuses as too large is split in halves until the refused record is
-// alone; the others are stored, and only the request holding that record is answered "too large" (with its index in
-// that request). Each request has `timeoutMs` from when it is queued for its answer; a request answered before its
-// send started (timeout, or `signal` aborted at shutdown) is left out of it, never sent late. Only a send that failed
-// calls `onFail()` (for /readyz); a slow send that succeeds does not.
-export function sendQueue(produce, timeoutMs, onFail = () => {}) {
-  const waiting = [];
-  let running = false;
-
-  const answer = (c, fn, value) => {
-    if (c.state === "answered") return;
-    c.state = "answered";
-    clearTimeout(c.timer);
-    c.signal?.removeEventListener("abort", c.onAbort);
-    fn(value);
-  };
-
-  // Delivers items ({record, caller, index}); fills acc.bad (refused as too large) and acc.failed (any other failure).
-  async function deliver(items, acc) {
-    if (acc.error) {
-      items.forEach((i) => acc.failed.add(i));
-      return;
+// Consecutive [start, end) ranges of `records`, each at most `maxBytes` estimated (a record larger than that alone).
+export function chunks(records, maxBytes) {
+  const out = [];
+  let start = 0;
+  let size = CHUNK_OVERHEAD;
+  records.forEach((r, i) => {
+    const n = estimateBytes(r);
+    if (i > start && size + n > maxBytes) {
+      out.push([start, i]);
+      start = i;
+      size = CHUNK_OVERHEAD;
     }
-    try {
-      await produce(items.map((i) => i.record));
-    } catch (err) {
-      const e = sendError(err);
-      if (!e.tooLarge) {
-        acc.error = e;
-        onFail();
-        items.forEach((i) => acc.failed.add(i));
-      } else if (items.length === 1) acc.bad.add(items[0]);
-      else {
-        const half = items.length >> 1;
-        await deliver(items.slice(0, half), acc);
-        await deliver(items.slice(half), acc);
+    size += n;
+  });
+  if (start < records.length) out.push([start, records.length]);
+  return out;
+}
+
+const TIMEOUT = Symbol("timeout");
+
+// The driver's send for one request. `produce(records)` sends one chunk. A chunk refused as too large is halved when it
+// holds several records (the broker's limit is below KAFKA_BATCH_BYTES; logged once), and is the request's too-large
+// record when it holds one: 422 with its index, the chunks before it stored, nothing after it sent. `onFail` / `onOk`
+// report a chunk that failed or timed out / was stored (for /readyz).
+export function kafkaSender(produce, { timeoutMs, batchBytes, log = () => {}, onFail = () => {}, onOk = () => {} }) {
+  let warned = false;
+  return async function send(records, signal) {
+    const deadline = Date.now() + timeoutMs;
+    const todo = chunks(records, batchBytes);
+    let stored = 0;
+    while (todo.length) {
+      const [a, b] = todo.shift();
+      if (signal?.aborted) throw new SendError("stopping", stored);
+      const left = deadline - Date.now();
+      if (left <= 0) throw new SendError(`Kafka: PUBLISH_TIMEOUT_MS (${timeoutMs} ms) reached with ${stored} of ${records.length} records stored`, stored);
+      let timer;
+      try {
+        const late = new Promise((resolve) => (timer = setTimeout(() => resolve(TIMEOUT), left)));
+        // A chunk still running at the deadline may yet be stored; the retry sends it again (a marked copy).
+        if ((await Promise.race([produce(records.slice(a, b)), late])) === TIMEOUT) {
+          onFail();
+          throw new SendError(`Kafka: no answer within PUBLISH_TIMEOUT_MS (${timeoutMs} ms); ${stored} of ${records.length} records stored`, stored);
+        }
+      } catch (err) {
+        if (err instanceof SendError) throw err;
+        const why = err?.type || err?.message || String(err);
+        if (!TOO_LARGE.test(why)) {
+          onFail();
+          throw new SendError(`Kafka: ${why}`, stored);
+        }
+        if (b - a === 1) throw new SendError(`Kafka: record ${a} larger than the broker accepts (MESSAGE_TOO_LARGE)`, stored, { tooLarge: true, rejected: [a] });
+        if (!warned) {
+          warned = true;
+          log(`Kafka refused a ${b - a}-record batch as too large: KAFKA_BATCH_BYTES (${batchBytes}) is above the broker's limit (message.max.bytes); sending smaller batches`);
+        }
+        const mid = a + ((b - a) >> 1);
+        todo.unshift([a, mid], [mid, b]);
+        continue;
+      } finally {
+        clearTimeout(timer);
       }
+      stored = b;
+      onOk();
     }
-  }
-
-  async function run() {
-    if (running) return;
-    const group = waiting.splice(0).filter((c) => c.state === "queued");
-    if (!group.length) return;
-    running = true;
-    group.forEach((c) => (c.state = "running"));
-    const items = group.flatMap((caller) => caller.records.map((record, index) => ({ record, caller, index })));
-    const acc = { bad: new Set(), failed: new Set(), error: null };
-    await deliver(items, acc);
-    for (const c of group) {
-      const mine = items.filter((i) => i.caller === c);
-      if (mine.some((i) => acc.failed.has(i))) answer(c, c.reject, new SendError(acc.error.message, 0));
-      else if (mine.some((i) => acc.bad.has(i))) {
-        const rejected = mine.filter((i) => acc.bad.has(i)).map((i) => i.index);
-        answer(c, c.reject, new SendError(`Kafka: record(s) ${rejected.join(", ")} larger than the broker accepts (MESSAGE_TOO_LARGE)`, 0, { tooLarge: true, rejected, storedAll: true }));
-      } else answer(c, c.resolve, { duplicates: 0 });
-    }
-    running = false;
-    run();
-  }
-
-  return function send(records, signal) {
-    return new Promise((resolve, reject) => {
-      const c = { records, resolve, reject, signal, state: "queued" };
-      c.onAbort = () => c.state === "queued" && answer(c, reject, new SendError("stopping before the send started", 0));
-      c.timer = setTimeout(() => answer(c, reject, new SendError(`Kafka: no answer within PUBLISH_TIMEOUT_MS (${timeoutMs} ms)`, 0)), timeoutMs);
-      signal?.addEventListener("abort", c.onAbort, { once: true });
-      if (signal?.aborted) return c.onAbort();
-      waiting.push(c);
-      run();
-    });
+    return { duplicates: 0 };
   };
 }
 
@@ -121,12 +119,10 @@ export async function kafkaDriver({ cfg, log, metrics, signal }) {
     requestTimeout: publish.timeoutMs,
     logLevel: logLevel.ERROR,
   });
-  // Not idempotent and no kafkajs retries (see the top of this file). One request in flight per broker connection. The
-  // topic must exist: a typo in OUTPUT_TOPIC must not create a new topic on brokers that allow auto-creation. The
+  // Not idempotent and no kafkajs retries (see the top of this file). The topic must exist: a typo in OUTPUT_TOPIC must not create a new topic on brokers that allow auto-creation. The
   // default partitioner is the Java client's (murmur2), so a key lands on the partition other clients expect.
   const producer = client.producer({
     idempotent: false,
-    maxInFlightRequests: 1,
     allowAutoTopicCreation: false,
     createPartitioner: Partitioners.DefaultPartitioner,
     retry: { retries: 0 },
@@ -147,24 +143,22 @@ export async function kafkaDriver({ cfg, log, metrics, signal }) {
   let up = true;
   metrics.up = true;
   const setUp = (v) => (up = metrics.up = v);
-  // kafkajs reports no lost broker connection while nothing is sent: /readyz turns 503 only after a send failed (a
-  // slow send that succeeds does not count). While down, the topic's metadata is asked for every 5 s; an answer means
-  // the brokers are back, and /readyz is 200 again.
+  // kafkajs reports no lost broker connection while nothing is sent: /readyz turns 503 after a chunk send failed or ran
+  // past its request's deadline, and 200 after the next chunk stored. While down, the topic's metadata is also asked for
+  // every 5 s; an answer means the brokers are back.
   const probe = setInterval(() => {
     if (!up) admin.fetchTopicMetadata({ topics: [kafka.topic] }).then(() => setUp(true), () => undefined);
   }, 5000);
   probe.unref();
   log(`publishing to Kafka topic ${kafka.topic} at ${kafka.brokers.join(", ")}`);
 
-  const send = sendQueue(
+  const send = kafkaSender(
     async (records) => {
       metrics.kafkaSends++;
       // The broker's own ack timeout is shorter than the client's request timeout, so its reason arrives first.
       await producer.send({ topic: kafka.topic, acks: -1, timeout: publish.timeoutMs - 500, messages: records.map(kafkaMessage) });
-      setUp(true);
     },
-    publish.timeoutMs,
-    () => setUp(false),
+    { timeoutMs: publish.timeoutMs, batchBytes: kafka.batchBytes, log, onFail: () => setUp(false), onOk: () => setUp(true) },
   );
 
   async function close(ms) {

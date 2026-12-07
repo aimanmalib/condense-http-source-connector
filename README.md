@@ -1,7 +1,5 @@
 # condense-http-source-connector
 
-Draft README for 0.1.0.
-
 A connector that takes records over HTTP and stores them in NATS JetStream or Apache Kafka. It is the counterpart of
 [condense-http-sink-connector](https://github.com/aimanmalib/condense-http-sink-connector), which reads from the same two
 brokers and sends records to an HTTP endpoint. The two can be chained: the sink signs its requests, and this connector
@@ -37,30 +35,39 @@ idempotency key and the same body lands on the copies already stored (within the
 
 - NATS: every record is published with a request that waits for the stream's PubAck, carries `Nats-Expected-Stream`,
   and, when it has a dedup id, `Nats-Msg-Id`. Before anything of a request is published, every record's encoded size
-  (payload + headers) is checked against the server's `max_payload` and the stream's `max_msg_size` (read at start and
-  after every reconnect): one record too large means nothing of that request is published and the answer is 422,
-  naming the record. A failed publish is retried `PUBLISH_RETRIES` times inside the request, starting from the first
-  record the stream did not confirm. While the connection is known to be down, a publish is refused at once instead of
-  being handed to the client, which would buffer it and send it after a reconnect.
-- Kafka: records go out with `acks=-1` and the answer is waited for. Sends run one at a time with group commit: the
-  requests that arrive while a send is in flight go out together in the next send, and each is answered when that send
-  is. A send that Kafka refuses as too large (`MESSAGE_TOO_LARGE`, which Kafka 3.9.1 returns both for a batch over
-  `message.max.bytes` and for one record over it; measured) is split in halves until the refused record is alone: the
-  other records ARE stored, and only the request that holds the refused record is answered 422, naming it. kafkajs's
-  own retries are off, so a request answered 503 can leave at most `PUBLISH_RETRIES + 1` copies of a record. Kafka has
-  no deduplication across sends: a retried request always adds copies; with an idempotency key each copy carries the
-  same `Http-Dedup-Id` header, so a consumer can drop it.
+  (payload + headers) is checked against the server's `max_payload` and the stream's `max_msg_size`. When the check
+  refuses a record, nothing of that request has been published, and the answer is 422 naming the record. A refusal by
+  the stream's limit reads the stream again first, so a limit an operator just raised is used at once. If the limit is
+  lowered while the connector runs, a record can pass the check and be refused by the server in the middle of a
+  request: the answer is then 422 too, and the records before it are stored. A failed publish is retried
+  `PUBLISH_RETRIES` times inside the request, starting from the first record the stream did not confirm. While the
+  connection is known to be down, a publish is refused at once instead of being handed to the client, which would
+  buffer it and send it after a reconnect.
+- Kafka: records go out with `acks=-1` and the answer is waited for. Each request sends its own records, cut into
+  consecutive chunks of at most `KAFKA_BATCH_BYTES` estimated bytes (value, key, header names and values, and a
+  per-record and per-chunk overhead that a unit test checks is never below what kafkajs encodes), sent one after
+  another, in order; requests run side by side. A chunk Kafka refuses as too large (`MESSAGE_TOO_LARGE`, which Kafka
+  3.9.1 returns both for a batch over `message.max.bytes` and for one record over it; measured) is halved when it holds
+  several records (`KAFKA_BATCH_BYTES` is then above the broker's limit, which is logged once), and when it holds one,
+  that record is the request's too-large record: the answer is 422 naming it, the chunks before it ARE stored, and
+  nothing after it is sent.
+- Copies (Kafka): a chunk that failed or ran past the deadline may have been stored, in whole or (across partitions) in
+  part, and a retry sends it again. So copies are possible whenever the answer was 503, or a retry happened inside a
+  request that ended 200. Kafka has no deduplication across sends; every copy of a record carries the same headers,
+  `Http-Dedup-Id` included when the request had an idempotency key, so a consumer can drop them.
 - Kafka, idempotence: the producer is **not** idempotent, as a precaution. Reading kafkajs 2.2.4
   (`src/producer/sendMessages.js` and its EOS manager) shows the idempotent producer moving a partition's sequence
   number forward before a produce and back on any error, also after a timeout where the broker may already have
   written the batch, so a later batch could be acknowledged as a duplicate and never stored. This was **not**
-  reproduced against Kafka 3.9.1: e2e step 15 with idempotence turned back on stays green. The cost of the precaution
-  is the copies above.
-- Answer time: `PUBLISH_TIMEOUT_MS` is the deadline of one attempt for the whole request, on both brokers. A request
-  whose broker does not answer is answered 503 after at most `(PUBLISH_RETRIES + 1) x PUBLISH_TIMEOUT_MS` plus the
-  backoffs (`PUBLISH_BACKOFF_MS`, doubling): 2 x 4000 + 500 = 8.5 s with the defaults. When this connector receives from
-  `condense-http-sink-connector`, keep that below the sink's `HTTP_TIMEOUT_MS` (10 s by default), or the sink gives up
-  first and sends again.
+  reproduced against Kafka 3.9.1: with `idempotent: true` (which kafkajs only allows with at least one retry of its
+  own) e2e steps 14 and 15 stay green. kafkajs's own retries are off. The cost of the precaution is the copies above.
+- Answer time: `PUBLISH_TIMEOUT_MS` is the deadline of one attempt for the whole request, on both brokers. When it
+  fires, the records confirmed so far (a prefix) count as stored, nothing more of that request is sent by that
+  attempt, and the retry goes on from there. Counted from the moment publishing starts, a request whose broker does
+  not answer is answered 503 after at most `(PUBLISH_RETRIES + 1) x PUBLISH_TIMEOUT_MS` plus the backoffs
+  (`PUBLISH_BACKOFF_MS`, doubling): 2 x 4000 + 500 = 8.5 s with the defaults. The time the sender takes to upload the
+  body comes on top. When this connector receives from `condense-http-sink-connector`, keep the total below the sink's
+  `HTTP_TIMEOUT_MS` (10 s by default), or the sink gives up first and sends again.
 - Dedup ids. Webhook with an idempotency key (header `IDEMPOTENCY_HEADER`, default `idempotency-key`): the first 32 hex
   digits of `sha256(key + "\n" + record index + "\n" + record bytes)`. A retry of the same request (same key, same body:
   what the sink sends) gives the same ids; a reused key with a different body gives new ids, so those records are
@@ -69,9 +76,11 @@ idempotency key and the same body lands on the copies already stored (within the
   the poll's time and the record's place in the response added, so every poll is stored and a held batch keeps its ids.
   Poll without `ID_FIELD`: none. On NATS the dedup id is `Nats-Msg-Id`; on both brokers it is also the `Http-Dedup-Id`
   header.
-- Poll: a record is remembered as published, and the response's `ETag` kept, only after the broker stored it. A batch
-  the broker did not take is held in memory and published first on the next tick, before the API is called again, so
-  an API that hands each record out only once loses nothing while the process keeps running. A held batch is lost when
+- Poll: a response is published in slices of `POLL_SLICE_RECORDS`, each its own publish with its own deadline and
+  retries. A record is remembered as published once its slice is stored; the response's `ETag` is kept once all of it
+  is. What the broker did not take is held in memory, exactly the records not yet stored, and published first on the
+  next tick, before the API is called again, so an API that hands each record out only once loses nothing while the
+  process keeps running. A held batch is lost when
   the process stops (the number dropped is logged at shutdown), and the memory of published contents too: after a
   restart every record is published once more (on NATS, with `POLL_EMIT=changed`, `Nats-Msg-Id` absorbs these within
   the duplicate window).
@@ -114,13 +123,16 @@ itself when it matches `[A-Za-z0-9_-]{1,64}`, otherwise the first 16 hex digits 
   heap, on the development host).
 - `Content-Encoding: gzip` is accepted; the body is inflated with its output limited to `MAX_BODY_BYTES` while
   inflating. Other encodings get `415`.
-- `REQUEST_TIMEOUT_MS` bounds the time to send the whole body, and also caps the time to send the headers. At the
-  default 10 s a 1 MiB body must arrive at about 105 KB/s or faster; a slower sender gets 408.
+- `REQUEST_TIMEOUT_MS` is two timers: one for the headers (Node's `headersTimeout`, min(60 s, `REQUEST_TIMEOUT_MS`),
+  checked every second), then one for the body, started when the headers are in. A request can so take up to about
+  twice `REQUEST_TIMEOUT_MS` to arrive. At the default 10 s a 1 MiB body must arrive at about 105 KB/s or faster; a
+  slower sender gets 408.
 - Answers: `400` (empty body, no records, invalid JSON for a JSON format, invalid gzip, bad idempotency key or
   `Content-Type`), `401` (the same body for every authentication failure; the reason goes to the log, at most one line
   per second), `408` (body not received within `REQUEST_TIMEOUT_MS`), `413` (body, inflated body or record count over
   the limit), `415`, `422` (a record larger than the broker accepts, with `records`: its index in the request; on NATS
-  nothing of the request was stored, on Kafka the other records were; not retried, since retrying cannot help),
+  nothing of the request was published when the size check refused it, on Kafka the chunks before it were stored; not
+  retried, since retrying cannot help),
   `429` with `Retry-After: 1` (`MAX_IN_FLIGHT` requests are publishing), `503` with `Retry-After: 1` (`MAX_READING`
   bodies are being read), `503` with `Retry-After: 5` (records not stored).
 - `MAX_IN_FLIGHT` counts requests past authentication and parsing, whose records are being published. `MAX_READING`
@@ -188,6 +200,7 @@ stops the start with exit code 2 and a message that names the variable. A settin
 | `KAFKA_SASL_MECHANISM` | `scram-sha-512` | `scram-sha-512`, `scram-sha-256` or `plain` |
 | `KAFKA_SSL` | `false` | use TLS |
 | `KAFKA_CLIENT_ID` | `condense-http-source` | Kafka client id |
+| `KAFKA_BATCH_BYTES` | `900000` | most estimated bytes in one produce request (a chunk of a request's records); keep it below the broker's `message.max.bytes`; from `1024` to `67108864` |
 
 ### Webhook (`MODE=webhook`)
 
@@ -231,7 +244,8 @@ stops the start with exit code 2 and a message that names the variable. A settin
 | `ID_FIELD` | none | dot path to each record's id |
 | `POLL_EMIT` | `changed` with `ID_FIELD` | `changed` (one record per id per response, its last occurrence, only when its content changed) or `all` (every record of every poll); needs `ID_FIELD` |
 | `POLL_REMEMBER` | `100000` | most ids whose last content is remembered; the one updated longest ago is forgotten first; at least `1` |
-| `POLL_MAX_BYTES` | `10485760` | largest response read; at least `1` |
+| `POLL_MAX_BYTES` | `10485760` | largest response read; from `1` to `1073741824` |
+| `POLL_SLICE_RECORDS` | `1000` | records per publish call; each slice has its own deadline and retries and is remembered once stored; from `1` to `1000000` |
 
 Poll details: redirects are not followed (a 3xx is a failed poll). `ETag` is sent back as `If-None-Match`, and `304`
 publishes nothing. A response that is not JSON, or has no array at `RECORDS_PATH`, is a failed poll and nothing is
@@ -253,11 +267,12 @@ never take (too large) is dropped with a log line and counted in `condense_http_
   `condense_http_source_requests_total{status}`, `condense_http_source_polls_total{outcome}` (`ok`, `not_modified`,
   `failed`), `condense_http_source_publish_failures_total` (requests or polls whose records could not all be stored
   after every retry), `condense_http_source_last_publish_timestamp_seconds`, `condense_http_source_kafka_sends_total` (produce calls to Kafka:
-  requests sent together count once, each half of a split counts).
+  one per chunk, halves of a refused chunk included).
 - `/readyz` and `condense_http_source_up`: on NATS they follow the connection (the client reports a disconnect at
-  once). On Kafka, kafkajs reports no lost connection while nothing is sent: they turn 503 / 0 only after a send
-  failed (a slow send that succeeds does not count, and neither does a request answered 503 at its deadline; with the
-  broker stopped, e2e step 14 measured /readyz turning 503 about 11 s after the first 503 answers), and back once a send succeeds or the topic's metadata, asked for every 5 s while down, is answered.
+  once). On Kafka, kafkajs reports no lost connection while nothing is sent: they turn 503 / 0 when a chunk send
+  failed or ran past its request's deadline, and back to 200 / 1 when a chunk is stored or the topic's metadata, asked
+  for every 5 s while down, is answered. With the broker stopped, how long that takes depends on kafkajs's connection
+  attempts (e2e step 14 prints it).
 - SIGTERM or SIGINT: new requests get 503 and `/readyz` 503; requests in progress get up to `SHUTDOWN_GRACE_MS`; then the
   broker connection is drained and closed, with what is left of the grace (at least 1 s) for that; the process exits
   0. The time limit on the drain is a precaution: a drain hanging on a NATS server that is down was not reproduced
@@ -280,13 +295,12 @@ never take (too large) is dropped with a log line and counted in `condense_http_
 - On NATS, ordering within a request holds when every publish succeeds. When a publish in the middle of a request
   fails, records after it may already be stored; the retry sends the failed record and everything after it again (with
   a dedup id the stream drops the copies; without one they are stored twice, and the retried record lands after them).
-- On Kafka, a retry always adds copies (see "How the guarantee works"), and a too-large record does not stop its
-  neighbours from being stored: when the sender sends the request again, they become marked copies.
+- On Kafka, copies are possible (see "How the guarantee works"), and a too-large record does not undo the chunks before
+  it: they are stored, and when the sender sends the request again they become marked copies.
 - Kafka record batches are much larger than the body: every record carries the `Http-*` headers. Measured with
-  kafkajs's encoder, a 1 MiB ndjson body of 9,362 small records (sink-style idempotency key) encodes to a 3,070,793-byte
-  batch, about 2.9 times the body and three times Kafka's default `message.max.bytes` (1,048,588). Such a send is
-  refused and split until the halves fit (e2e step 16), which costs round trips; raising `message.max.bytes` on the
-  topic avoids that.
+  kafkajs's encoder, a 1 MiB ndjson body of 9,362 small records (sink-style idempotency key) encodes to 3,070,793 bytes,
+  about 2.9 times the body and three times Kafka's default `message.max.bytes` (1,048,588). Such a request is sent in
+  chunks of `KAFKA_BATCH_BYTES` (900,000 estimated bytes by default; e2e step 16 prints how many produce calls one such request took).
 - The poll memory and a held poll batch are in the process: both are lost on restart.
 - With `POLL_EMIT=all` or without `ID_FIELD`, a record too large for the broker is dropped again (and logged) on every
   poll that returns it.
@@ -314,7 +328,7 @@ docker run -d --name nats-e2e -p 4222:4222 nats:2 -js --user e2e --pass e2e-pass
 SINK_DIR=../condense-http-sink-connector E2E_IPTABLES=1 node test/e2e.mjs   # the sink checkout needs `npm ci`
 ```
 
-Steps 1-8 are in `test/e2e.mjs`, 9-15 in `test/e2e-more.mjs`, 16-19 in `test/e2e-limits.mjs`. Step 15 drops the
+Steps 1-8 are in `test/e2e.mjs`, 9-15 in `test/e2e-more.mjs`, 16-22 in `test/e2e-limits.mjs`. Step 15 drops the
 broker's answers with `sudo iptables`; without `E2E_IPTABLES=1` it is skipped. `E2E_STEPS=1,2` runs some steps. Each
 step prints one `N ok:` line with what it measured; steps whose "once" depends on NATS deduplication print the stream's
 duplicate window and how long the step took.

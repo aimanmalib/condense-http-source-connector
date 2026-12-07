@@ -25,7 +25,7 @@ const pass = process.env.NATS_E2E_PASS || "e2e-pass";
 const container = process.env.NATS_CONTAINER || "nats-e2e";
 const brokers = process.env.KAFKA_BROKERS || "127.0.0.1:9092";
 const saslBrokers = process.env.KAFKA_SASL_BROKERS || "127.0.0.1:9094";
-const steps = (process.env.E2E_STEPS || Array.from({ length: 20 }, (_, i) => i + 1).join(",")).split(",").map(Number);
+const steps = (process.env.E2E_STEPS || Array.from({ length: 22 }, (_, i) => i + 1).join(",")).split(",").map(Number);
 const run = Date.now();
 const TOKEN = ["e2e", "tok", String(run)].join("-"); // built at run time: not a secret, and not mistaken for one
 const SECRET = ["e2e", "hmac", String(run)].join("-");

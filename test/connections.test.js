@@ -109,3 +109,22 @@ test("401 log lines: at most one per second, with the count of those left out", 
   assert.equal(lines.length, 2);
   assert.match(lines[1], /no bearer token \(and 4 more 401s since the last line\)/);
 });
+
+test("reading slots come back: aborted and timed-out bodies leave MAX_READING at 0, then a request is served", async (t) => {
+  const w = await start({ MAX_READING: "3", REQUEST_TIMEOUT_MS: "800" });
+  t.after(w.close);
+  const aborted = await Promise.all(Array.from({ length: 3 }, () => headersOnly(w.port, { authorization: `Bearer ${TOKEN}`, "content-length": "10" }, 100)));
+  aborted.forEach((x) => x.socket.destroy());
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(w.handler.reading(), 0, "an aborted body kept its reading slot");
+  const slow = await Promise.all(Array.from({ length: 3 }, () => headersOnly(w.port, { authorization: `Bearer ${TOKEN}`, "content-length": "10" }, 200)));
+  assert.equal(w.handler.reading(), 3);
+  const fourth = await headersOnly(w.port, { authorization: `Bearer ${TOKEN}`, "content-length": "10" }, 300);
+  fourth.socket.destroy();
+  assert.equal(fourth.answer, "HTTP/1.1 503 Service Unavailable");
+  await new Promise((r) => setTimeout(r, 1000)); // past REQUEST_TIMEOUT_MS: the slow ones get 408
+  slow.forEach((x) => x.socket.destroy());
+  assert.equal(w.handler.reading(), 0, "a timed-out body kept its reading slot");
+  assert.equal(w.handler.active(), 0);
+  assert.equal((await w.send('{"ok":1}', json)).status, 200);
+});

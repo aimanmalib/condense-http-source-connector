@@ -27,14 +27,18 @@ function oneOf(env, name, allowed, fallback) {
   return v;
 }
 
+// Upper bound of every time setting: Node's timers overflow (and fire at once) beyond 2^31 - 1 ms, about 24.8 days.
+const HOUR_MS = 3600000;
+
 // Go-style durations, as the Condense NATS connectors take them: 500ms, 2s, 1m, 1h. A bare number is seconds.
-function duration(env, name, fallbackMs, minMs = 0) {
+function duration(env, name, fallbackMs, minMs = 0, maxMs = HOUR_MS) {
   const raw = (env[name] ?? "").trim();
   if (!raw) return fallbackMs;
   const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(raw);
   if (!m) throw new ConfigError(`${name} must be a duration such as 500ms, 2s or 1m, got "${raw}"`);
   const ms = Math.round(Number(m[1]) * { ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] || "s"]);
   if (ms < minMs) throw new ConfigError(`${name} must be at least ${minMs} ms, got "${raw}"`);
+  if (ms > maxMs) throw new ConfigError(`${name} must be at most ${maxMs / 60000} min, got "${raw}"`);
   return ms;
 }
 
@@ -122,10 +126,11 @@ function nats(env, servers) {
   };
 }
 
-// Two names for one setting (the second is the name other connectors use). Both set to different values is refused.
+// Two names for one setting (the second is the name other connectors use), compared as trimmed comma-separated lists.
+// Both set to different values is refused.
 function alias(env, name, other) {
-  const a = (env[name] || "").trim();
-  const b = (env[other] || "").trim();
+  const a = list(env[name]).join(",");
+  const b = list(env[other]).join(",");
   if (a && b && a !== b) throw new ConfigError(`${name} and ${other} are two names for one setting and are set to different values; set one`);
   return a || b;
 }
@@ -144,6 +149,8 @@ function kafka(env, brokers) {
     password,
     saslMechanism: oneOf(env, "KAFKA_SASL_MECHANISM", ["scram-sha-512", "scram-sha-256", "plain"], "scram-sha-512"),
     ssl: bool(env, "KAFKA_SSL"),
+    // Most estimated bytes in one produce request; below the broker's message.max.bytes (1048588 by default).
+    batchBytes: int(env, "KAFKA_BATCH_BYTES", 900000, 1024, 67108864),
   };
 }
 
@@ -239,7 +246,7 @@ function oauth2(env) {
 }
 
 const WEBHOOK_ONLY = ["WEBHOOK_PATH", "WEBHOOK_TOKEN", "HMAC_SECRET", "SIGNATURE_HEADER", "SIGNATURE_MAX_AGE_S", "ALLOW_UNAUTHENTICATED", "BODY_FORMAT", "MAX_BODY_BYTES", "MAX_RECORDS_PER_REQUEST", "MAX_IN_FLIGHT", "MAX_READING", "MAX_CONNECTIONS", "REQUEST_TIMEOUT_MS", "IDEMPOTENCY_HEADER", "FORWARD_HEADERS"];
-const POLL_ONLY = ["POLL_URL", "POLL_INTERVAL", "POLL_METHOD", "POLL_BODY", "POLL_HEADERS", "HTTP_TIMEOUT_MS", "HTTP_USER_AGENT", "RECORDS_PATH", "ID_FIELD", "POLL_EMIT", "POLL_REMEMBER", "POLL_MAX_BACKOFF", "POLL_MAX_BYTES", "OAUTH2_TOKEN_URL", "OAUTH2_CLIENT_ID", "OAUTH2_CLIENT_SECRET", "OAUTH2_SCOPE", "OAUTH2_AUDIENCE", "OAUTH2_AUTH_METHOD"];
+const POLL_ONLY = ["POLL_URL", "POLL_INTERVAL", "POLL_METHOD", "POLL_BODY", "POLL_HEADERS", "HTTP_TIMEOUT_MS", "HTTP_USER_AGENT", "RECORDS_PATH", "ID_FIELD", "POLL_EMIT", "POLL_REMEMBER", "POLL_MAX_BACKOFF", "POLL_MAX_BYTES", "POLL_SLICE_RECORDS", "OAUTH2_TOKEN_URL", "OAUTH2_CLIENT_ID", "OAUTH2_CLIENT_SECRET", "OAUTH2_SCOPE", "OAUTH2_AUDIENCE", "OAUTH2_AUTH_METHOD"];
 
 function webhook(env) {
   const path = (env.WEBHOOK_PATH || "/").trim();
@@ -260,22 +267,22 @@ function webhook(env) {
     token,
     hmacSecret,
     signatureHeader,
-    signatureMaxAgeS: int(env, "SIGNATURE_MAX_AGE_S", 300, 1),
+    signatureMaxAgeS: int(env, "SIGNATURE_MAX_AGE_S", 300, 1, 86400),
     idempotencyHeader,
     forwardHeaders: forwardHeaders(env.FORWARD_HEADERS, signatureHeader, idempotencyHeader),
     bodyFormat: oneOf(env, "BODY_FORMAT", ["auto", "ndjson", "json-array", "single"], "auto"),
     // Capped well below what a Buffer can hold; a body beyond 256 MiB is not a webhook.
     maxBodyBytes: int(env, "MAX_BODY_BYTES", 1048576, 1, 268435456),
-    maxRecords: int(env, "MAX_RECORDS_PER_REQUEST", 10000, 1),
+    maxRecords: int(env, "MAX_RECORDS_PER_REQUEST", 10000, 1, 1000000),
     // Requests past authentication and parsing that are being published at once.
-    maxInFlight: int(env, "MAX_IN_FLIGHT", 32, 1),
+    maxInFlight: int(env, "MAX_IN_FLIGHT", 32, 1, 100000),
     // Requests sending their body after passing the checks that need no body (token, signature header): the bound on
     // memory held for bodies (MAX_READING x MAX_BODY_BYTES). More get 503.
-    maxReading: int(env, "MAX_READING", 64, 1),
+    maxReading: int(env, "MAX_READING", 64, 1, 100000),
     // Open connections (server.maxConnections); 0 = no cap set by the connector. A cap counts idle connections too, so
     // a flood of idle sockets would lock every sender out: that is a job for the load balancer or proxy in front.
-    maxConnections: int(env, "MAX_CONNECTIONS", 0, 0),
-    requestTimeoutMs: int(env, "REQUEST_TIMEOUT_MS", 10000, 100),
+    maxConnections: int(env, "MAX_CONNECTIONS", 0, 0, 1000000),
+    requestTimeoutMs: int(env, "REQUEST_TIMEOUT_MS", 10000, 100, HOUR_MS),
   };
 }
 
@@ -303,26 +310,29 @@ function poll(env, version) {
     body: method === "POST" ? env.POLL_BODY || "" : null,
     headers,
     userAgent,
-    timeoutMs: int(env, "HTTP_TIMEOUT_MS", 10000, 100),
+    timeoutMs: int(env, "HTTP_TIMEOUT_MS", 10000, 100, HOUR_MS),
     oauth2: auth,
     intervalMs,
     maxBackoffMs,
     recordsPath: dotPath(env, "RECORDS_PATH"),
     idField,
     emit: idField ? oneOf(env, "POLL_EMIT", ["changed", "all"], "changed") : "all",
-    remember: int(env, "POLL_REMEMBER", 100000, 1),
-    maxBytes: int(env, "POLL_MAX_BYTES", 10485760, 1),
+    remember: int(env, "POLL_REMEMBER", 100000, 1, 10000000),
+    maxBytes: int(env, "POLL_MAX_BYTES", 10485760, 1, 1073741824),
+    // Records published per publish call: each slice has its own deadline and retries, and is remembered once stored.
+    sliceRecords: int(env, "POLL_SLICE_RECORDS", 1000, 1, 1000000),
   };
 }
 
 // Every setting of one broker. Without TARGET_BROKER a setting of the broker that is not used is refused (it would be
 // silently unused); with TARGET_BROKER the environment is expected to hold both sets, and it is ignored with a warning.
 const NATS_VARS = ["NATS_URL", "STREAM_NAME", "NATS_SUBJECT", "NATS_CLIENT_NAME", "NATS_AUTH_MECHANISM", "NATS_CREDS_FILE", "NATS_CREDS", "NATS_JWT", "NATS_NKEY", "NATS_USER_SEED", "NATS_TOKEN", "NATS_USERNAME", "NATS_PASSWORD", "NATS_TLS_ENABLED", "NATS_TLS_CA", "NATS_TLS_MODE", "NATS_TLS_CERT", "NATS_TLS_KEY", "NATS_TLS_INSECURE_SKIP_VERIFY"];
-const KAFKA_VARS = ["KAFKA_BROKERS", "KAFKA_BOOTSTRAP_SERVERS", "OUTPUT_TOPIC", "KAFKA_TOPIC", "KAFKA_USERNAME", "KAFKA_PASSWORD", "KAFKA_SASL_MECHANISM", "KAFKA_SSL", "KAFKA_CLIENT_ID"];
+const KAFKA_VARS = ["KAFKA_BROKERS", "KAFKA_BOOTSTRAP_SERVERS", "OUTPUT_TOPIC", "KAFKA_TOPIC", "KAFKA_USERNAME", "KAFKA_PASSWORD", "KAFKA_SASL_MECHANISM", "KAFKA_SSL", "KAFKA_CLIENT_ID", "KAFKA_BATCH_BYTES"];
 
 export function loadConfig(env, version = "0.0.0") {
   const natsServers = list(env.NATS_URL);
-  const brokers = list(alias(env, "KAFKA_BROKERS", "KAFKA_BOOTSTRAP_SERVERS"));
+  // The alias pair is checked only when Kafka is the output; an unused broker's settings are refused or warned below.
+  let brokers = list(env.KAFKA_BROKERS || env.KAFKA_BOOTSTRAP_SERVERS);
   // A platform may set the variables of both brokers for every connector: TARGET_BROKER then says which one this
   // connector writes to (the same rule as SOURCE_BROKER in condense-http-sink-connector).
   const chosen = (env.TARGET_BROKER || "").trim().toLowerCase();
@@ -334,6 +344,7 @@ export function loadConfig(env, version = "0.0.0") {
   if (chosen === "nats" && !natsServers.length) throw new ConfigError("TARGET_BROKER=nats needs NATS_URL");
   if (chosen === "kafka" && !brokers.length) throw new ConfigError("TARGET_BROKER=kafka needs KAFKA_BROKERS");
   const output = chosen || (natsServers.length ? "nats" : "kafka");
+  if (output === "kafka") brokers = list(alias(env, "KAFKA_BROKERS", "KAFKA_BOOTSTRAP_SERVERS"));
   const warnings = [];
   const unused = output === "nats" ? KAFKA_VARS : NATS_VARS;
   for (const name of unused) {
@@ -351,7 +362,7 @@ export function loadConfig(env, version = "0.0.0") {
   const port = int(env, "PORT", 8080, 1, 65535);
   const metricsPort = int(env, "METRICS_PORT", 0, 0, 65535);
   if (metricsPort && metricsPort === port) throw new ConfigError("METRICS_PORT must differ from PORT: metrics are never served on the webhook port");
-  return {
+  const cfg = {
     mode,
     output,
     warnings,
@@ -361,16 +372,22 @@ export function loadConfig(env, version = "0.0.0") {
     publish: {
       // Worst-case answer time for a request whose broker does not answer: (PUBLISH_RETRIES + 1) x PUBLISH_TIMEOUT_MS
       // plus the backoffs; with these defaults 2 x 4000 + 500 = 8.5 s, under the sink's 10 s HTTP timeout.
-      retries: int(env, "PUBLISH_RETRIES", 1, 0),
-      backoffMs: int(env, "PUBLISH_BACKOFF_MS", 500, 0),
-      timeoutMs: int(env, "PUBLISH_TIMEOUT_MS", 4000, 1000),
+      retries: int(env, "PUBLISH_RETRIES", 1, 0, 100),
+      backoffMs: int(env, "PUBLISH_BACKOFF_MS", 500, 0, HOUR_MS),
+      timeoutMs: int(env, "PUBLISH_TIMEOUT_MS", 4000, 1000, HOUR_MS),
     },
     port,
     webhook: mode === "webhook" ? webhook(env) : null,
     poll: mode === "poll" ? poll(env, version) : null,
     // How long start-up waits for the broker and the stream or topic before exiting with code 1; 0 = wait for ever.
-    startupTimeoutMs: int(env, "STARTUP_TIMEOUT_S", 600, 0) * 1000,
-    shutdownGraceMs: int(env, "SHUTDOWN_GRACE_MS", 10000, 0),
+    // Only compared with elapsed time, never handed to a timer: up to 7 days.
+    startupTimeoutMs: int(env, "STARTUP_TIMEOUT_S", 600, 0, 604800) * 1000,
+    shutdownGraceMs: int(env, "SHUTDOWN_GRACE_MS", 10000, 0, HOUR_MS),
     metrics: { port: metricsPort, host: (env.METRICS_HOST || "0.0.0.0").trim() },
   };
+  // The longest wait between retries is PUBLISH_BACKOFF_MS x 2^(PUBLISH_RETRIES - 1); it must fit a timer too.
+  if (cfg.publish.retries && cfg.publish.backoffMs * 2 ** (cfg.publish.retries - 1) > HOUR_MS) {
+    throw new ConfigError("PUBLISH_BACKOFF_MS x 2^(PUBLISH_RETRIES - 1), the longest wait between retries, must be at most 60 min");
+  }
+  return cfg;
 }

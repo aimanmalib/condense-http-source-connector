@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { publisher, record, SendError, PublishError } from "../src/publish.js";
 import { covers, wantedSubjects, subjectOf, connectOptions, publishRecords, natsSender } from "../src/publish-nats.js";
-import { kafkaMessage, permanentKafkaError, sendQueue } from "../src/publish-kafka.js";
+import { kafkaMessage, permanentKafkaError, kafkaSender, chunks, estimateBytes } from "../src/publish-kafka.js";
+import { createRequire } from "node:module";
 import { Metrics } from "../src/metrics.js";
 import { loadConfig } from "../src/config.js";
 
@@ -149,6 +150,25 @@ test("NATS: a record over max_payload or the stream's max_msg_size (payload + he
   assert.equal(js.calls.length, 3);
 });
 
+test("NATS: a refusal by the stream's max_msg_size reads the stream again first; a raised limit lets the record through", async () => {
+  const js = fakeJs();
+  let maxMsgSize = 50;
+  let reads = 0;
+  const refresh = async () => { reads++; maxMsgSize = 100000; }; // the operator raised the limit since it was read
+  const send = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize }), 1000, refresh);
+  await send([record(Buffer.from("x".repeat(500)))]);
+  assert.equal(reads, 1);
+  assert.equal(js.calls.length, 1);
+  // Still too large after reading it again: refused, nothing published. Over max_payload: no read at all.
+  const strict = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize: 50 }), 1000, async () => reads++);
+  await assert.rejects(strict([record(Buffer.from("x".repeat(500)))]), (err) => err.tooLarge && err.stored === 0);
+  assert.equal(reads, 2);
+  const payload = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 100, maxMsgSize: -1 }), 1000, async () => reads++);
+  await assert.rejects(payload([record(Buffer.from("x".repeat(500)))]), (err) => err.tooLarge);
+  assert.equal(reads, 2, "a max_payload refusal read the stream");
+  assert.equal(js.calls.length, 1);
+});
+
 test("NATS: PUBLISH_TIMEOUT_MS is the deadline of the whole request, not of each window", async () => {
   const js = { calls: 0, publish: async (s, d, o) => { js.calls++; await new Promise((r) => setTimeout(r, 30)); return { stream: "S", duplicate: false, timeout: o.timeout }; } };
   const t0 = Date.now();
@@ -219,110 +239,92 @@ test("NATS: the stream's max_msg_size refusal (JetStream error 10054) is too lar
   await assert.rejects(publishRecords(js, fakeHeaders, [record(Buffer.from("x"))], { subject: "in", stream: "S" }), (err) => err.tooLarge === true);
 });
 
-// A fake Kafka producer: each produce waits until released (or fails), and what each produce got is recorded.
-function fakeProducer() {
-  const sent = [];
-  const pending = [];
-  return {
-    sent,
-    pending,
-    produce: (records) =>
-      new Promise((resolve, reject) => {
-        sent.push(records.map((r) => r.value.toString()).join());
-        pending.push({ resolve, reject });
-      }),
-  };
-}
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
-const one = (v) => [record(Buffer.from(v))];
+const big = (n, bytes) => Array.from({ length: n }, (_, i) => record(Buffer.alloc(bytes, 97 + (i % 26))));
+const TL = () => Object.assign(new Error("too big"), { type: "MESSAGE_TOO_LARGE" });
 
-test("Kafka queue: group commit; requests that arrive during a send go out together in the next one", async () => {
-  const p = fakeProducer();
-  const send = sendQueue(p.produce, 1000);
-  const a = send(one("a"));
-  const b = send([record(Buffer.from("b1")), record(Buffer.from("b2"))]);
-  const c = send(one("c"));
-  await tick(5);
-  assert.deepEqual(p.sent, ["a"]);
-  p.pending[0].resolve();
-  await a;
-  await tick(5);
-  assert.deepEqual(p.sent, ["a", "b1,b2,c"]);
-  p.pending[1].resolve();
-  assert.deepEqual(await Promise.all([b, c]), [{ duplicates: 0 }, { duplicates: 0 }]);
+test("Kafka: the size estimate is never below what kafkajs puts on the wire", async () => {
+  const require = createRequire(import.meta.url);
+  const { RecordBatch } = require("kafkajs/src/protocol/recordBatch/v0");
+  const Record = require("kafkajs/src/protocol/recordBatch/record/v0");
+  const hdrs = [["Http-Source", "webhook"], ["Http-Received-At", new Date().toISOString()], ["Http-Content-Type", "application/x-ndjson"], ["Idempotency-Key", "k-1-2"], ["Http-Record-Index", "123"]];
+  for (const [n, size, headers, key] of [[1, 1, [], null], [1000, 1, [], null], [1000, 100, hdrs, "V1"], [2, 200000, hdrs, null], [5000, 2, hdrs, "abc"]]) {
+    const recs = Array.from({ length: n }, () => record(Buffer.alloc(size, 120), { key, headers, dedupId: "0123456789abcdef".repeat(2) }));
+    const wire = (await RecordBatch({ compression: 0, records: recs.map((r, i) => Record({ offsetDelta: i, timestampDelta: 0, ...kafkaMessage(r) })), firstTimestamp: Date.now(), maxTimestamp: Date.now(), producerId: -1, producerEpoch: 0, firstSequence: 0, partitionLeaderEpoch: 0, lastOffsetDelta: n - 1 })).buffer.length;
+    const estimate = 100 + recs.reduce((t, r) => t + estimateBytes(r), 0);
+    assert.ok(estimate >= wire, `${n} x ${size} B: estimate ${estimate} < wire ${wire}`);
+  }
 });
 
-test("Kafka queue: 32 requests behind one slow produce all succeed (and take 2 produce calls)", async () => {
-  let calls = 0;
-  const send = sendQueue(async () => { calls++; await tick(330); }, 1000);
-  const pub = publisher({ send }, { retries: 1, backoffMs: 10 }, { sleep: tick });
-  const res = await Promise.allSettled(Array.from({ length: 32 }, () => pub(one("x"), "webhook")));
-  assert.equal(res.filter((r) => r.status === "fulfilled").length, 32);
-  assert.equal(calls, 2);
-});
-
-test("Kafka queue: a slow send that succeeds is not a failure for /readyz; a request's deadline answers it 503", async () => {
-  let fails = 0;
-  const p = fakeProducer();
-  const send = sendQueue(p.produce, 50, () => fails++);
-  const a = send(one("a"));
-  await assert.rejects(a, /no answer within PUBLISH_TIMEOUT_MS/);
-  p.pending[0].resolve();
-  await tick(5);
-  assert.equal(fails, 0);
-  const b = send(one("b"));
-  await tick(5);
-  p.pending[1].reject(new Error("Connection error"));
-  await assert.rejects(b, (err) => err instanceof SendError && !err.tooLarge);
-  assert.equal(fails, 1);
-});
-
-test("Kafka queue: a request answered before its send started is skipped, never sent late", async () => {
-  const p = fakeProducer();
-  const send = sendQueue(p.produce, 50);
-  const a = send(one("a"));
-  const stop = new AbortController();
-  const b = send(one("b"), stop.signal); // answered by shutdown while queued
-  const c = send(one("c")); // answered by its deadline while a hangs
-  stop.abort();
-  await Promise.all([assert.rejects(b, /stopping before the send started/), assert.rejects(c, /no answer within/), assert.rejects(a, /no answer within/)]);
-  p.pending[0].resolve();
-  await tick(10);
-  assert.deepEqual(p.sent, ["a"], "a send whose caller had its answer went out later");
-  const d = send(one("d"));
-  await tick(5);
-  p.pending[1].resolve();
-  await d;
-  assert.deepEqual(p.sent, ["a", "d"]);
-});
-
-test("Kafka queue: a too-large send is split in halves; only the request with the refused record is answered too large", async () => {
+test("Kafka: a request is cut into consecutive chunks of at most KAFKA_BATCH_BYTES estimated bytes, sent in order", async () => {
+  const recs = big(10, 300); // about 316 bytes each
+  const parts = chunks(recs, 1000);
+  assert.deepEqual(parts, [[0, 2], [2, 4], [4, 6], [6, 8], [8, 10]]);
+  assert.deepEqual(chunks(big(3, 5000), 1000), [[0, 1], [1, 2], [2, 3]], "a record over the limit is a chunk of its own");
   const sent = [];
-  const produce = async (records) => {
-    const values = records.map((r) => r.value.toString());
-    sent.push(values.join());
-    if (values.includes("BIG")) throw Object.assign(new Error("too big"), { type: "MESSAGE_TOO_LARGE" });
-  };
-  const p = fakeProducer();
-  let first = true;
-  const send = sendQueue(async (records) => (first ? ((first = false), p.produce(records)) : produce(records)), 1000);
-  const hold = send(one("h"));
-  const a = send([record(Buffer.from("a0")), record(Buffer.from("a1"))]);
-  const b = send([record(Buffer.from("b0")), record(Buffer.from("BIG")), record(Buffer.from("b2"))]);
-  const c = send(one("c"));
-  await tick(5);
-  p.pending[0].resolve();
-  await hold;
-  assert.deepEqual(await a, { duplicates: 0 });
-  assert.deepEqual(await c, { duplicates: 0 });
-  await assert.rejects(b, (err) => err.tooLarge && err.rejected.join() === "1" && err.storedAll === true);
-  const stored = sent.filter((x) => !x.includes("BIG")).join().split(",");
-  assert.deepEqual(stored.sort(), ["a0", "a1", "b0", "b2", "c"]);
+  const send = kafkaSender(async (r) => sent.push(r.map((x) => x.value[0])), { timeoutMs: 1000, batchBytes: 1000 });
+  await send(recs);
+  assert.deepEqual(sent.flat(), recs.map((r) => r.value[0]));
+  assert.equal(sent.length, 5);
 });
 
-test("Kafka queue: broker errors become SendError; only MESSAGE_TOO_LARGE is too large", async () => {
-  const send = sendQueue(async () => { throw Object.assign(new Error("too big"), { type: "MESSAGE_TOO_LARGE" }); }, 100);
-  await assert.rejects(send(one("a")), (err) => err instanceof SendError && err.tooLarge === true && err.rejected.join() === "0");
-  const send2 = sendQueue(async () => { throw Object.assign(new Error("x"), { type: "RECORD_LIST_TOO_LARGE" }); }, 100);
-  await assert.rejects(send2(one("a")), (err) => err instanceof SendError && err.tooLarge === false);
+test("Kafka: a later chunk failing after earlier ones were stored → stored = those; the retry resumes there; nothing sent twice in one attempt", async () => {
+  const sent = [];
+  let n = 0;
+  const send = kafkaSender(async (r) => { sent.push(r.map((x) => x.value[0])); if (++n === 3) throw new Error("NOT_ENOUGH_REPLICAS"); }, { timeoutMs: 1000, batchBytes: 1000 });
+  const recs = big(10, 300);
+  await assert.rejects(send(recs), (err) => err instanceof SendError && err.stored === 4 && !err.tooLarge);
+  assert.equal(sent.length, 3, "a chunk after the failed one was sent");
+  n = 0;
+  const pub = publisher({ send: kafkaSender(async (r) => { sent.push(r.map((x) => x.value[0])); if (++n === 2) throw new Error("NOT_ENOUGH_REPLICAS"); }, { timeoutMs: 1000, batchBytes: 1000 }) }, { retries: 1, backoffMs: 1 }, { sleep: noSleep });
+  sent.length = 0;
+  await pub(recs, "webhook");
+  // attempt 1: chunk 0 stored, chunk 1 fails; attempt 2 resumes at record 2.
+  assert.deepEqual(sent.flat(), [...[0, 1], ...[2, 3], ...[2, 3, 4, 5, 6, 7, 8, 9]].map((i) => recs[i].value[0]));
+});
+
+test("Kafka: PUBLISH_TIMEOUT_MS reached mid-request → stored = the confirmed prefix; that attempt sends nothing more", async () => {
+  const sent = [];
+  const send = kafkaSender(async (r) => { sent.push(r.length); await tick(40); }, { timeoutMs: 100, batchBytes: 1000 });
+  const t0 = Date.now();
+  await assert.rejects(send(big(10, 300)), (err) => err instanceof SendError && err.stored === 4 && /PUBLISH_TIMEOUT_MS/.test(err.message));
+  assert.ok(Date.now() - t0 < 1000, "the caller was not answered at the deadline");
+  await tick(100);
+  assert.equal(sent.length, 3, "a chunk was sent after the deadline");
+});
+
+test("Kafka: one record too large in the middle → too large with its index, the chunks before it stored, nothing after it sent", async () => {
+  const recs = [...big(4, 300), record(Buffer.alloc(5000, 90)), ...big(4, 300)];
+  const sent = [];
+  const send = kafkaSender(async (r) => { sent.push(r.length); if (r.some((x) => x.value.length > 1000)) throw TL(); }, { timeoutMs: 1000, batchBytes: 1000 });
+  await assert.rejects(send(recs), (err) => err.tooLarge && err.rejected.join() === "4" && err.stored === 4);
+  assert.deepEqual(sent, [2, 2, 1]);
+});
+
+test("Kafka: a chunk of several records refused as too large is halved (broker limit below KAFKA_BATCH_BYTES), logged once", async () => {
+  const logs = [];
+  const sent = [];
+  const send = kafkaSender(async (r) => { sent.push(r.length); if (r.length > 2) throw TL(); }, { timeoutMs: 1000, batchBytes: 100000, log: (m) => logs.push(m) });
+  await send(big(8, 100));
+  await send(big(8, 100));
+  assert.deepEqual(sent.slice(0, 7), [8, 4, 2, 2, 4, 2, 2]);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /KAFKA_BATCH_BYTES \(100000\) is above the broker's limit/);
+});
+
+test("Kafka: requests are independent: one slow request does not fail 31 others", async () => {
+  let fails = 0;
+  let oks = 0;
+  const send = kafkaSender(async (r) => { if (r[0].value.toString() === "slow") await tick(300); }, { timeoutMs: 100, batchBytes: 1000, onFail: () => fails++, onOk: () => oks++ });
+  const slow = send([record(Buffer.from("slow"))]);
+  const others = await Promise.allSettled(Array.from({ length: 31 }, (_, i) => send([record(Buffer.from(`r${i}`))])));
+  assert.equal(others.filter((x) => x.status === "fulfilled").length, 31);
+  await assert.rejects(slow, /PUBLISH_TIMEOUT_MS/);
+  assert.equal(fails, 1);
+  assert.equal(oks, 31);
+});
+
+test("Kafka: broker errors become SendError; only MESSAGE_TOO_LARGE is too large", async () => {
+  const send = kafkaSender(async () => { throw Object.assign(new Error("x"), { type: "RECORD_LIST_TOO_LARGE" }); }, { timeoutMs: 100, batchBytes: 1000 });
+  await assert.rejects(send([record(Buffer.from("a"))]), (err) => err instanceof SendError && err.tooLarge === false);
 });

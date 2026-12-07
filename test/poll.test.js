@@ -302,3 +302,38 @@ test("ticks never overlap and the loop stops when asked", async () => {
   assert.equal(most, 1);
   assert.equal(ticks, 3);
 });
+
+test("a large response is published in slices: each stored once and remembered, the API called again afterwards", async () => {
+  const n = 100000;
+  const body = "[" + Array.from({ length: n }, (_, i) => `{"id":${i}}`).join(",") + "]";
+  const s = setup({ ID_FIELD: "id", POLL_SLICE_RECORDS: "1000" }, { answers: [{ body }] });
+  const seen = new Uint8Array(n);
+  // A broker whose deadline allows 5000 records per publish call: a whole-response publish would never finish.
+  s.poller.publish = async (records) => {
+    if (records.length > 5000) {
+      records.slice(0, 5000).forEach((r) => seen[JSON.parse(r.value).id]++);
+      throw new PublishError("PUBLISH_TIMEOUT_MS reached", { stored: 5000 });
+    }
+    for (const r of records) seen[JSON.parse(r.value).id]++;
+  };
+  assert.equal((await s.poller.tick()).outcome, "ok");
+  assert.ok(seen.every((c) => c === 1), "a record was stored twice or not at all");
+  assert.equal(s.poller.memory.size, n);
+  assert.equal((await s.poller.tick()).published, 0);
+  assert.equal(s.requests.length, 2, "the API was not called again after the response was stored");
+});
+
+test("resuming after a failure in the middle of a large response is linear", async () => {
+  const n = 160000;
+  const body = "[" + Array.from({ length: n }, (_, i) => `{"i":${i}}`).join(",") + "]";
+  const s = setup({ POLL_SLICE_RECORDS: "1000000" }, { answers: [{ body }] });
+  let failedAt = 0;
+  s.poller.publish = async () => {
+    failedAt = performance.now();
+    throw new PublishError("timeout", { stored: n / 2 });
+  };
+  assert.equal((await s.poller.tick()).outcome, "failed");
+  const ms = performance.now() - failedAt;
+  assert.equal(s.poller.held(), n / 2);
+  assert.ok(ms < 100, `the bookkeeping after the failure took ${Math.round(ms)} ms`);
+});
