@@ -158,7 +158,7 @@ function headerName(env, name, fallback) {
 }
 
 // Headers the connector puts on every record; a forwarded request header of the same name would be ambiguous.
-export const OWN_RECORD_HEADERS = ["http-source", "http-received-at", "http-content-type", "idempotency-key", "http-record-index", "http-dedup-id", "http-url", "http-record-id"];
+const OWN_RECORD_HEADERS = ["http-source", "http-received-at", "http-content-type", "idempotency-key", "http-record-index", "http-dedup-id", "http-url", "http-record-id"];
 // Never copied onto records: they carry credentials, and NATS acts on "Nats-*" headers when a message is stored.
 const SECRET_HEADERS = ["authorization", "proxy-authorization", "cookie"];
 

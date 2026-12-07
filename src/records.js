@@ -94,7 +94,7 @@ export function arrayElements(text) {
 }
 
 const NDJSON_TYPES = ["application/x-ndjson", "application/jsonl", "application/x-jsonlines", "application/jsonlines"];
-export const mediaType = (contentType) => (contentType || "").split(";")[0].trim().toLowerCase();
+const mediaType = (contentType) => (contentType || "").split(";")[0].trim().toLowerCase();
 
 function utf8(body) {
   if (!isUtf8(body)) throw new BodyError(400, "body is not valid UTF-8 JSON");
