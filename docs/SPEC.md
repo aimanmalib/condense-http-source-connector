@@ -194,7 +194,7 @@ What the code does where this contract is silent, was found unsafe, or was chang
 13. **`auto` also takes `application/x-jsonlines` and `application/jsonlines`** as ndjson.
 14. **`Http-Record-Id`** is percent-encoded when the id is not printable ASCII (a JSON string id can hold line breaks,
     which a NATS header cannot carry).
-15. **Kafka `/readyz`** turns 503 only after a send failed: kafkajs reports no lost connection while nothing is sent.
+15. **Kafka `/readyz`** turns 503 only after a send failed or timed out: kafkajs reports no lost connection while nothing is sent.
 16. **Shutdown** gives closing the broker connection what is left of `SHUTDOWN_GRACE_MS` (at least 1 s), then closes it
     without draining, so a broker that is down cannot hold the exit.
 17. **Logs**: at most one 401 line per second, with the count left out; text from outside (OAuth error, record ids) is

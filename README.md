@@ -233,7 +233,7 @@ never take (too large) is dropped with a log line and counted in `condense_http_
   after every retry), `condense_http_source_last_publish_timestamp_seconds`.
 - `/readyz` and `condense_http_source_up`: on NATS they follow the connection (the client reports a disconnect at
   once). On Kafka, kafkajs reports no lost connection while nothing is sent: they turn 503 / 0 only after a send
-  failed, and back once a send succeeds or the topic's metadata, asked for every 5 s while down, is answered.
+  failed or timed out, and back once a send succeeds or the topic's metadata, asked for every 5 s while down, is answered.
 - SIGTERM or SIGINT: new requests get 503 and `/readyz` 503; requests in progress get up to `SHUTDOWN_GRACE_MS`; then the
   broker connection is drained and closed, with what is left of the grace (at least 1 s) for that, so a broker that is
   down cannot hold the exit; the process exits 0. Polled records still held for the broker are dropped (logged).
