@@ -150,7 +150,7 @@ Calls `POLL_URL` every `POLL_INTERVAL` (Go-style duration, default `30s`, from `
   answers), `_polls_total{outcome}` (`ok`, `not_modified`, `failed`), `_publish_failures_total`,
   `_records_dropped_total{reason}` (polled records the broker will never take), `_kafka_sends_total` (produce calls),
   `_last_publish_timestamp_seconds`.
-- SIGTERM/SIGINT: stop accepting (new requests get 503), let in-flight requests finish for up to
+- `SIGTERM`/`SIGINT`: stop accepting (new requests get 503), let in-flight requests finish for up to
   `SHUTDOWN_GRACE_MS` (default 10000), flush and close the broker connection (within what is left of the grace, at
   least 1 s), exit 0.
 - Start-up waits for the broker (and stream or topic) up to `STARTUP_TIMEOUT_S`; credentials or permissions that are
@@ -177,7 +177,7 @@ End to end against a real NATS server and a real Kafka broker (run in the `berat
 6. Poll: a local API whose records change between polls → only changed records are published; API failing → backoff,
    then recovery; restart → each record once more, absorbed by `Nats-Msg-Id` on NATS.
 7. Authentication: no token, wrong token, stale signature → 401 and nothing published.
-8. SIGTERM during traffic: in-flight requests are answered, later ones get 503, exit code 0.
+8. `SIGTERM` during traffic: in-flight requests are answered, later ones get 503, exit code 0.
 
 ## Deviations (0.1.0 as built)
 

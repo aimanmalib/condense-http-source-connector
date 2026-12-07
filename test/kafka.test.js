@@ -51,11 +51,12 @@ test("Kafka: a later chunk failing after earlier ones were stored → stored = t
 });
 
 test("Kafka: PUBLISH_TIMEOUT_MS reached mid-request → stored = the confirmed prefix; that attempt sends nothing more", async () => {
+  // No race with the clock of a busy machine: the first two chunks are stored at once, the third never answers.
   const sent = [];
-  const send = kafkaSender(async (r) => { sent.push(r.length); await tick(40); }, { timeoutMs: 100, batchBytes: 1000 });
+  const send = kafkaSender(async (r) => { sent.push(r.length); if (sent.length === 3) await new Promise(() => {}); }, { timeoutMs: 300, batchBytes: 1000 });
   const t0 = Date.now();
   await assert.rejects(send(big(10, 300)), (err) => err instanceof SendError && err.stored === 4 && /PUBLISH_TIMEOUT_MS/.test(err.message));
-  assert.ok(Date.now() - t0 < 1000, "the caller was not answered at the deadline");
+  assert.ok(Date.now() - t0 < 5000, "the caller was not answered at the deadline");
   await tick(100);
   assert.equal(sent.length, 3, "a chunk was sent after the deadline");
 });

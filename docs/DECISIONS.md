@@ -2,7 +2,7 @@
 
 Newest first. Each entry: what was decided, why, and how to undo it.
 
-## D1 — Choices that are expensive to change, answered before the first line of code (8 Dec 2026)
+## D1: Choices that are expensive to change, answered before the first line of code (8 Dec 2026)
 
 This is an open-source connector, not a product with accounts or money, so several of the usual questions are "not
 applicable"; they are written down so nobody has to wonder.
@@ -17,7 +17,7 @@ applicable"; they are written down so nobody has to wonder.
 
 Undo: nothing to undo; a later decision replaces a row.
 
-## D2 — Why this connector, and why both brokers (8 Dec 2026)
+## D2: Why this connector, and why both brokers (8 Dec 2026)
 
 Measured on docs.condense.io, 8 Dec 2026:
 
@@ -35,7 +35,7 @@ setting names of the Condense NATS connectors (`NATS_URL`, `STREAM_NAME`, `NATS_
 
 Undo: none needed; dropping a broker is deleting one module.
 
-## D3 — Scope of 0.1.0 (8 Dec 2026)
+## D3: Scope of 0.1.0 (8 Dec 2026)
 
 Two modes, like the 2.6.0 connector: `MODE=webhook` (default) and `MODE=poll`. The full contract is `docs/SPEC.md`.
 Left out on purpose until someone asks: GTFS-Realtime (protobuf) decoding, pagination and cursors for polling, Avro,

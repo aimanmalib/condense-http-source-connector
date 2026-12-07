@@ -1,0 +1,19 @@
+$ TOKEN=quickstart-token
+$ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/x-ndjson" \
+    --data-binary $'{"vehicleId":"V1","speed":42}\n{"vehicleId":"V2","speed":17}\n' http://localhost:8080/
+{"accepted":2}
+$ docker compose run --rm stream nats --server nats://nats:4222 stream get EVENTS 2
+Item: EVENTS#2 received 2026-12-07 19:49:10.121694555 +0000 UTC (144ms) on Subject events.in.V2
+
+Headers:
+  Http-Source: webhook
+  Http-Received-At: 2026-12-07T19:49:10.118Z
+  Http-Content-Type: application/x-ndjson
+  Nats-Expected-Stream: EVENTS
+
+{"vehicleId":"V2","speed":17}
+
+
+$ docker compose logs connector
+connector-1  | [2026-12-07T19:49:09.148Z] listening on :8080: POST /, GET /healthz, GET /readyz
+connector-1  | [2026-12-07T19:49:09.194Z] publishing to events.in.<key> on stream EVENTS at nats://nats:4222 (duplicate window 120 s)

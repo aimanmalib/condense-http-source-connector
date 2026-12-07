@@ -9,7 +9,7 @@
 <a href="#quick-start">Quick start</a> · <a href="#configuration">Configuration</a> · <a href="#limits">Limits</a> · <a href="#bahasa-melayu">Bahasa Melayu</a><br>
 Built in Malaysia by <a href="https://aimanmalib.com">Aiman Malib</a> · <a href="https://sasateguh.com">Sasa Teguh</a></p>
 
-A connector for [Condense](https://www.condense.io) pipelines that takes records over HTTP, from senders that post to it (webhook mode) or from an API it calls on a schedule (poll mode), and stores them in NATS JetStream (the broker Condense 3.0 embeds) or Kafka. It runs against any other NATS server or Kafka cluster too. A sender gets `200` only after the broker confirmed every record of its request; anything less is `503`, and a retry with the same idempotency key lands on the copies already stored. In end-to-end step 13, run against real NATS and Kafka brokers, 1,000 Kafka records went through [condense-http-sink-connector](https://github.com/aimanmalib/condense-http-sink-connector) into this connector and on to a NATS stream while this connector was killed with SIGKILL in the middle and restarted: all 1,000 arrived, each once. It is the counterpart of that sink connector, and the two share one HMAC signature scheme. This is a community project: Zeliot, which makes Condense, does not maintain it.
+A connector for [Condense](https://www.condense.io) pipelines that takes records over HTTP, from senders that post to it (webhook mode) or from an API it calls on a schedule (poll mode), and stores them in NATS JetStream (the broker Condense 3.0 embeds) or Kafka. It runs against any other NATS server or Kafka cluster too. A sender gets `200` only after the broker confirmed every record of its request; anything less is `503`, and a retry with the same idempotency key lands on the copies already stored. In end-to-end step 13, run against real NATS and Kafka brokers, 1,000 Kafka records went through [condense-http-sink-connector](https://github.com/aimanmalib/condense-http-sink-connector) into this connector and on to a NATS stream while this connector was killed with `SIGKILL` in the middle and restarted: all 1,000 arrived, each once. It is the counterpart of that sink connector, and the two share one HMAC signature scheme. This is a community project: Zeliot, which makes Condense, does not maintain it.
 
 ```mermaid
 flowchart LR
@@ -30,7 +30,7 @@ flowchart LR
 - **Records arrive as written.** JSON is never re-serialised: an array element is stored as the exact text it had, so `12345678901234567890` and `1.10` keep their text. Binary bodies are stored byte for byte.
 - **Authentication before the body.** A bearer token, the sink's HMAC-SHA256 signature over the bytes on the wire, or both. The token and the signature header's form and age are checked before a byte of the body is read; a listener without either does not start unless told to.
 - **Bounded.** Limits for body size (enforced while reading and while inflating gzip), records per request (counted while splitting), bodies being read, requests publishing, and body arrival time. Kafka sends are cut into chunks below the broker's message size before they go out.
-- **Operable.** `/healthz`, `/readyz`, Prometheus metrics on a separate port, a graceful shutdown on SIGTERM, and no secret, signature or raw text from a sender in the log.
+- **Operable.** `/healthz`, `/readyz`, Prometheus metrics on a separate port, a graceful shutdown on `SIGTERM`, and no secret, signature or raw text from a sender in the log.
 
 ## Quick start
 
@@ -39,24 +39,23 @@ cd examples/quickstart
 docker compose up --build -d
 ```
 
-This starts NATS with JetStream, creates a stream `EVENTS` for `events.>`, and runs the connector in webhook mode with the token `quickstart-token` and `KEY_FIELD=vehicleId`. A real run, in the CI sandbox:
+This starts NATS with JetStream, creates a stream `EVENTS` for `events.>`, and runs the connector in webhook mode with the token `quickstart-token` and `KEY_FIELD=vehicleId`.
 
-```text
-$ TOKEN=quickstart-token
-$ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/x-ndjson" \
-    --data-binary $'{"vehicleId":"V1","speed":42}\n{"vehicleId":"V2","speed":17}\n' http://localhost:8080/
-{"accepted":2}
-$ docker compose run --rm stream nats --server nats://nats:4222 stream get EVENTS 2
-Item: EVENTS#2 received 2026-12-07 19:49:10.121694555 +0000 UTC (144ms) on Subject events.in.V2
+Then send two records and read one back:
 
-Headers:
-  Http-Source: webhook
-  Http-Received-At: 2026-12-07T19:49:10.118Z
-  Http-Content-Type: application/x-ndjson
-  Nats-Expected-Stream: EVENTS
-
-{"vehicleId":"V2","speed":17}
+```bash
+TOKEN=quickstart-token
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/x-ndjson" \
+  --data-binary $'{"vehicleId":"V1","speed":42}\n{"vehicleId":"V2","speed":17}\n' http://localhost:8080/
+docker compose run --rm stream nats --server nats://nats:4222 stream get EVENTS 2
 ```
+
+A real run:
+
+<p align="center"><img src="docs/images/quickstart.png" width="720" alt="Terminal output of the quickstart: curl posts two ndjson records with a bearer token and gets {&quot;accepted&quot;:2}; record 2 read back from stream EVENTS is on subject events.in.V2 with headers Http-Source webhook, Http-Received-At and Http-Content-Type; the connector log shows it listening on port 8080 and publishing to events.in.&lt;key&gt; on stream EVENTS."></p>
+
+<p align="center"><sub>Rendered by <a href="docs/tools/terminal_png.py"><code>docs/tools/terminal_png.py</code></a> from the session saved in <a href="docs/data/quickstart.txt"><code>docs/data/quickstart.txt</code></a>.</sub></p>
+
 
 Stop with `docker compose down -v`.
 
@@ -188,11 +187,11 @@ Redirects are not followed (a 3xx is a failed poll). `ETag` is sent back as `If-
 | `METRICS_PORT` | `0` | port for Prometheus metrics on `/metrics`; `0` = off; must differ from `PORT`; at most `65535` |
 | `METRICS_HOST` | `0.0.0.0` | interface for the metrics port |
 | `STARTUP_TIMEOUT_S` | `600` | how long start-up waits for the broker and the stream or topic; `0` = for ever, at most `604800`. Refused credentials or permissions stop it at once |
-| `SHUTDOWN_GRACE_MS` | `10000` | after SIGTERM or SIGINT, how long requests or the poll in progress may take; from `0` to `3600000` |
+| `SHUTDOWN_GRACE_MS` | `10000` | after `SIGTERM` or `SIGINT`, how long requests or the poll in progress may take; from `0` to `3600000` |
 
 - Logs: one line per event on stdout. Tokens, secrets, signatures and passwords are not logged; `POLL_URL` is logged as its origin only. Text that comes from outside (an OAuth token endpoint's error, a record id) is logged escaped as a JSON string; request paths and header values are not logged. Refused requests give at most one `401` line per second, with the number left out since the last line.
 - `/readyz`: on NATS it follows the connection (the client reports a disconnect at once). On Kafka, kafkajs reports no lost connection while nothing is sent: `/readyz` turns 503 when a chunk send failed or ran past its request's deadline, and back to 200 when a chunk is stored or the topic's metadata, asked for every 5 s while down, is answered.
-- SIGTERM or SIGINT: new requests get 503 and `/readyz` 503; requests and the poll in progress get up to `SHUTDOWN_GRACE_MS`; then publishing in flight is cut (both drivers stop between chunks or windows and during one), the broker connection is drained and closed with what is left of the grace (at least 1 s), and the process exits 0. The time limit on the drain is a precaution: a drain hanging on a NATS server that is down was not reproduced. Polled records still held for the broker are dropped, and the number is logged.
+- `SIGTERM` or `SIGINT`: new requests get 503 and `/readyz` 503; requests and the poll in progress get up to `SHUTDOWN_GRACE_MS`; then publishing in flight is cut (both drivers stop between chunks or windows and during one), the broker connection is drained and closed with what is left of the grace (at least 1 s), and the process exits 0. The time limit on the drain is a precaution: a drain hanging on a NATS server that is down was not reproduced. Polled records still held for the broker are dropped, and the number is logged.
 
 ## How the guarantee works
 
@@ -281,12 +280,12 @@ The end-to-end test stops and starts both containers, and step 15 drops the brok
 5. Bridge: sink (Kafka, HMAC, gzip) to this connector to NATS, the connector stopped for 10 s in the middle: every record once.
 6. Poll: only changed records, backoff on API failure, a broker outage loses nothing, a restart is absorbed by `Nats-Msg-Id`.
 7. Authentication: no token, wrong token, stale and wrong signatures get the same 401; nothing published.
-8. SIGTERM during traffic: requests in flight answered, later ones 503, exit code 0.
+8. `SIGTERM` during traffic: requests in flight answered, later ones 503, exit code 0.
 9. One idempotency key, two bodies: both stored; the same body again: not stored twice.
 10. Senders with forged signatures and unfinished bodies do not take the publishing slots of a signed sender.
 11. A record over the stream's `max_msg_size`: 422, not retried.
-12. SIGTERM while NATS is down: exit code 0 within the grace.
-13. Bridge with the connector killed (SIGKILL) mid-traffic: every record once.
+12. `SIGTERM` while NATS is down: exit code 0 within the grace.
+13. Bridge with the connector killed (`SIGKILL`) mid-traffic: every record once.
 14. Kafka stopped and started: 503 in bounded time, then 200; every record there, every copy marked.
 15. The broker's answers dropped while it keeps writing: every record answered 200 is there, every copy marked.
 16. A 1 MiB body to a 3-partition topic: 200, every record once, exactly the produce calls `chunks()` predicts.

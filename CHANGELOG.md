@@ -24,4 +24,4 @@ First release.
   and kept lower, when the broker refuses a chunk as too large; record key from `KEY_FIELD`, `Http-Dedup-Id` header).
   `TARGET_BROKER` chooses when both brokers' settings are present. `PUBLISH_TIMEOUT_MS` is the deadline of one attempt
   for a whole request; a retry goes on from the records confirmed so far. Shutdown cuts a publish in flight.
-- `/healthz`, `/readyz`, Prometheus metrics on a separate port, graceful shutdown on SIGTERM.
+- `/healthz`, `/readyz`, Prometheus metrics on a separate port, graceful shutdown on `SIGTERM`.
