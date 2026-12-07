@@ -149,3 +149,30 @@ End to end against a real NATS server and a real Kafka broker (run in the `berat
    then recovery; restart → each record once more, absorbed by `Nats-Msg-Id` on NATS.
 7. Authentication: no token, wrong token, stale signature → 401 and nothing published.
 8. SIGTERM during traffic: in-flight requests are answered, later ones get 503, exit code 0.
+
+## Deviations (0.1.0 as built)
+
+What the code does where this contract is silent, contradictory or was changed, and why.
+
+1. **Settings added**: `PUBLISH_BACKOFF_MS` (200), `PUBLISH_TIMEOUT_MS` (5000), `POLL_MAX_BYTES` (10 MiB; a poll
+   response is otherwise unbounded memory), `METRICS_HOST`. A setting of the other mode, or of the other broker, is
+   refused with exit code 2 instead of being ignored. `NATS_TLS_INSECURE_SKIP_VERIFY=true` is refused, as in the sink.
+2. **`MAX_IN_FLIGHT` counts a request from the first byte of its body read**, not only while publishing. Otherwise
+   bodies being read are unbounded memory (§5 "no unbounded memory"). Cost: slow senders take slots, for at most
+   `REQUEST_TIMEOUT_MS`.
+3. **Token-only authentication is checked before the body is read** (a request without the token costs no body read).
+   With `HMAC_SECRET` set, both checks run after the body, every time, so §2 "same timing" holds between them.
+4. **413 when a record is larger than the broker accepts** (NATS `max_payload`, Kafka `MESSAGE_TOO_LARGE`), without
+   retries: a 503 would make the sender retry for ever. **400** for an idempotency key that is not 1–256 visible ASCII
+   characters, and for a `Content-Type` with control characters (both end up in record headers).
+5. **`MODE=poll` also serves `/healthz` and `/readyz` on `PORT`** (§2 defines them for the webhook only).
+6. **Poll, broker failure**: the batch is held, published first on the next tick at `POLL_INTERVAL` (no backoff), and the
+   API is not called while it is held. Backoff (§3) applies to API failures only. A poll response that is not JSON or
+   has no array is a failed poll and backs off like an API failure.
+7. **`Retry-After` is honoured up to one day** when it is longer than the current backoff (§3 sets no cap).
+8. **Contradiction, `POLL_EMIT=all` with `ID_FIELD`**: §3 says every record of every poll is published; §4 gives such
+   records a dedup id from id + content. Both are implemented: every record is published, and on NATS the stream drops an
+   unchanged repeat within its duplicate window. The safer reading was kept (no duplicates after a restart).
+9. **`auto` also takes `application/x-jsonlines` and `application/jsonlines`** as ndjson.
+10. **`Http-Record-Id`** is percent-encoded when the id is not printable ASCII (a JSON string id can hold line breaks,
+    which a NATS header cannot carry).
