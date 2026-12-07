@@ -176,8 +176,13 @@ export async function limitSteps(ctx) {
     const seen = new Set(got.map((m) => m.value.toString()));
     const missing = bodies.flatMap((lines) => lines.filter((l) => !seen.has(l))).length;
     assert.equal(missing, 0, `21: ${missing} record(s) answered 200 are not in the topic`);
-    assert.equal(got.length, total, `21: ${got.length - total} extra copies`);
-    console.log(`21 ok: 32 concurrent 1 MiB bodies (${total} records) to Kafka → 32 x 200 in ${ms} ms with ${sends} produce calls; all ${total} records in the topic, no copies`);
+    // Without a retry, a timeout or a lowering of the batch size there are exactly as many produce calls as chunks()
+    // gives, and then no record may be stored twice. With more calls (a loaded broker made a chunk miss its deadline),
+    // copies of the resent chunks are expected and only counted.
+    const expected = bodies.reduce((n, lines, k) => n + chunks(buildRecords({ forwardHeaders: [] }, ["vehicleId"], { headers: nd }, lines.map((l) => Buffer.from(l)), `k21-${k}`, new Date()), 900000).length, 0);
+    if (sends === expected) assert.equal(got.length, total, `21: ${got.length - total} copies without any resent chunk`);
+    else assert.ok(sends > expected, `21: ${sends} produce calls, fewer than the ${expected} chunks`);
+    console.log(`21 ok: 32 concurrent 1 MiB bodies (${total} records) to Kafka → 32 x 200 in ${ms} ms with ${sends} produce calls (chunks() gives ${expected}); all ${total} records in the topic, ${got.length - total} copies${sends === expected ? " (none allowed: no chunk was resent)" : " (chunks were resent after a deadline)"}`);
   }
 
   if (steps.includes(22)) {

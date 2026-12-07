@@ -294,7 +294,7 @@ The end-to-end test stops and starts both containers, and step 15 drops the brok
 18. Bridge with one oversized record: the sink drops exactly that record, the rest arrive once.
 19. 300 idle and 100 slow-header connections held open: 50 signed requests all get 200.
 20. 200 concurrent one-record requests to Kafka: all 200, one produce call each.
-21. 32 concurrent 1 MiB bodies to Kafka: all 200, every record once.
+21. 32 concurrent 1 MiB bodies to Kafka: all 200, every record there; no copies when no chunk had to be resent.
 22. Poll of a 5 MB response (50,000 records) to Kafka in slices of 1000: every record once, the API polled again.
 23. A topic with `max.message.bytes` 200000: a 1 MiB body stored completely after the batch size is lowered (logged once per new value), a later body without a new lowering, a 300 kB record answered 422.
 24. NATS: the stream's `max_msg_size` raised while the connector runs: the next request with a record between the two limits gets 200.

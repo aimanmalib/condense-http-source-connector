@@ -13,7 +13,7 @@ const M = {
   // c: skip the HMAC check after the body (step 7)
   c: [["src/auth.js", "  if (!cfg.hmacSecret) return null;\n  return verify(", "  return null;\n  return verify("]],
   // d2: a failed poll batch treated as stored (step 6)
-  d2: [["src/poll.js", "          batch.items = part.concat(items.slice(i));\n          return false;", "          this.#remember(part);\n          return false;"]],
+  d2: [["src/poll.js", "          batch.items = part.concat(items.slice(i));\n          return false;", "          this.#remember(part);\n          batch.items = items.slice(i);\n          return false;"]],
   // e: MAX_IN_FLIGHT counts body reads (step 10)
   e: [["src/webhook.js", "    if (publishing >= cfg.maxInFlight) return refuse(req, res, 429", "    if (active >= cfg.maxInFlight) return refuse(req, res, 429"]],
   // h: a connection cap of 128 again, MAX_READING not enforced (step 19)
