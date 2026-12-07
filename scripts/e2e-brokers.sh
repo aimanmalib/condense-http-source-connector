@@ -16,6 +16,16 @@ docker run -d --name kafka-e2e -p 9092:9092 -p 9094:9094 \
   -e KAFKA_SASL_ENABLED_MECHANISMS=PLAIN -e "KAFKA_LISTENER_NAME_SASL__PLAINTEXT_PLAIN_SASL_JAAS_CONFIG=$JAAS" \
   -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
   -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 apache/kafka:3.9.1 >/dev/null
-for _ in $(seq 1 60); do (echo > /dev/tcp/127.0.0.1/9092) 2>/dev/null && break; sleep 1; done
-sleep 2
-echo "brokers up: nats-e2e (4222), kafka-e2e (9092, SASL 9094)"
+# An open port is not a ready broker (Docker's proxy accepts connections before Kafka listens): wait for the server's
+# own "started" line, and show its log if the container stops instead.
+for _ in $(seq 1 120); do
+  if docker logs kafka-e2e 2>&1 | grep -q "Kafka Server started"; then
+    echo "brokers up: nats-e2e (4222), kafka-e2e (9092, SASL 9094)"
+    exit 0
+  fi
+  if [ "$(docker inspect -f '{{.State.Running}}' kafka-e2e 2>/dev/null)" != "true" ]; then break; fi
+  sleep 1
+done
+echo "kafka-e2e did not start:" >&2
+docker logs kafka-e2e 2>&1 | tail -30 >&2
+exit 1
