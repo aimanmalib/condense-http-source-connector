@@ -70,7 +70,7 @@ async function main() {
     server.once("error", (err) => reject(new Error(`listener on port ${cfg.port}: ${err.code || err.message}`)));
     server.listen(cfg.port, resolve);
   });
-  log(`${cfg.mode === "webhook" ? `webhook on :${cfg.port}${cfg.webhook.path}` : "health checks"} on :${cfg.port} (/healthz, /readyz)`);
+  log(`listening on :${cfg.port}: ${cfg.mode === "webhook" ? `POST ${cfg.webhook.path}, ` : ""}GET /healthz, GET /readyz`);
   // Only the client of the broker in use is loaded.
   const { connect } = cfg.output === "nats" ? { connect: (await import("./src/publish-nats.js")).natsDriver } : { connect: (await import("./src/publish-kafka.js")).kafkaDriver };
   const d = await connect({ cfg, log, metrics, signal: stopping.signal });

@@ -60,6 +60,35 @@ export function connectOptions(nats, authenticators) {
   };
 }
 
+// Publishes records in windows of WINDOW and waits for every PubAck. Each message names the stream it must land in
+// (Nats-Expected-Stream) and carries its dedup id as Nats-Msg-Id. On a failure, SendError.stored = the records before
+// the first one that failed, all of which the stream confirmed. `headers` = the client's header factory.
+export async function publishRecords(js, headers, records, nats) {
+  let duplicates = 0;
+  for (let i = 0; i < records.length; i += WINDOW) {
+    const window = records.slice(i, i + WINDOW);
+    const results = await Promise.allSettled(
+      window.map((r) => {
+        const h = headers();
+        for (const [name, value] of r.headers) h.append(name, value);
+        return js.publish(subjectOf(nats.subject, r.key), r.value, {
+          headers: h,
+          expect: { streamName: nats.stream },
+          ...(r.dedupId ? { msgID: r.dedupId } : {}),
+        });
+      }),
+    );
+    const bad = results.findIndex((r) => r.status === "rejected");
+    duplicates += results.filter((r) => r.status === "fulfilled" && r.value.duplicate).length;
+    if (bad !== -1) {
+      const err = results[bad].reason;
+      const tooLarge = /max_payload/i.test(err?.message || "");
+      throw Object.assign(new SendError(`NATS: ${err?.message || err}`, i + bad), { tooLarge });
+    }
+  }
+  return { duplicates };
+}
+
 // Errors that waiting will not fix: they need a person (credentials, permissions).
 const permanent = (err) => /authorization|authentication|permission|invalid (jwt|nkey|credentials)|user authentication/i.test(`${err?.name} ${err?.message}`);
 
@@ -98,37 +127,11 @@ export async function natsDriver({ cfg, log, metrics, signal }) {
   })().catch(() => undefined);
   nc.closed().then(() => (up = metrics.up = false));
 
-  function message(r) {
-    const h = headers();
-    for (const [name, value] of r.headers) h.append(name, value);
-    return h;
-  }
-
   async function send(records) {
     // While the connection is down the client would buffer the publish and send it after a reconnect, possibly after
     // the request was answered 503. Refusing at once keeps the answer and the outcome in step.
     if (!up) throw new SendError("NATS connection is down", 0);
-    let duplicates = 0;
-    for (let i = 0; i < records.length; i += WINDOW) {
-      const window = records.slice(i, i + WINDOW);
-      const results = await Promise.allSettled(
-        window.map((r) =>
-          js.publish(subjectOf(nats.subject, r.key), r.value, {
-            headers: message(r),
-            expect: { streamName: nats.stream },
-            ...(r.dedupId ? { msgID: r.dedupId } : {}),
-          }),
-        ),
-      );
-      const bad = results.findIndex((r) => r.status === "rejected");
-      duplicates += results.filter((r) => r.status === "fulfilled" && r.value.duplicate).length;
-      if (bad !== -1) {
-        const err = results[bad].reason;
-        const tooLarge = /max_payload/i.test(err?.message || "");
-        throw Object.assign(new SendError(`NATS: ${err?.message || err}`, i + bad), { tooLarge });
-      }
-    }
-    return { duplicates };
+    return publishRecords(js, headers, records, nats);
   }
 
   return {
