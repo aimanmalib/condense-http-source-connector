@@ -153,34 +153,63 @@ test("NATS: a refusal by the stream's max_msg_size reads the stream again first;
   const js = fakeJs();
   let maxMsgSize = 50;
   let reads = 0;
-  const refresh = async () => { reads++; maxMsgSize = 100000; }; // the operator raised the limit since it was read
+  const refresh = async () => { reads++; maxMsgSize = 100000; return true; }; // the operator raised the limit since it was read
   const send = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize }), 1000, refresh);
   await send([record(Buffer.from("x".repeat(500)))]);
   assert.equal(reads, 1);
   assert.equal(js.calls.length, 1);
   // Still too large after reading it again: refused, nothing published. Over max_payload: no read at all.
-  const strict = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize: 50 }), 1000, async () => reads++);
+  const strict = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize: 50 }), 1000, async () => (reads++, true));
   await assert.rejects(strict([record(Buffer.from("x".repeat(500)))]), (err) => err.tooLarge && err.stored === 0);
   assert.equal(reads, 2);
-  const payload = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 100, maxMsgSize: -1 }), 1000, async () => reads++);
+  const payload = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 100, maxMsgSize: -1 }), 1000, async () => (reads++, true));
   await assert.rejects(payload([record(Buffer.from("x".repeat(500)))]), (err) => err.tooLarge);
   assert.equal(reads, 2, "a max_payload refusal read the stream");
   assert.equal(js.calls.length, 1);
 });
 
-test("NATS: the stream re-read is bounded by the deadline and happens at most once a second per process", async () => {
+test("NATS: no request is answered \"too large\" on a stream limit read before it arrived", async () => {
+  // Two requests at once, and one shortly after a read: each waits for a read that started after it was refused.
+  const js = fakeJs();
+  let maxMsgSize = 50;
+  let raised = 50;
+  let reads = 0;
+  const refresh = async () => { reads++; await tick(20); maxMsgSize = raised; return true; };
+  const send = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize }), 5000, refresh);
+  const rec = () => [record(Buffer.from("x".repeat(500)))];
+  raised = 100000; // the operator raises the limit; the connector still holds 50
+  await Promise.all([send(rec()), send(rec())]);
+  assert.equal(reads, 1, "two requests refused together share one read");
+  assert.equal(js.calls.length, 2);
+  // The stream is back at 50 and the connector has read that; then the limit is raised right after that read: a request
+  // refused inside the same second must wait for the next read, not be answered on the one that came before it.
+  maxMsgSize = raised = 50;
+  await assert.rejects(send(rec()), (err) => err.tooLarge);
+  assert.equal(reads, 2);
+  raised = 100000;
+  const t0 = Date.now();
+  await send(rec());
+  assert.ok(Date.now() - t0 < 3000, "the wait for the next read is about a second");
+  assert.equal(reads, 3);
+  assert.equal(js.calls.length, 3);
+});
+
+test("NATS: the stream re-read starts at most once a second, and a read that does not finish in time gives \"not stored\", not \"too large\"", async () => {
   const js = fakeJs();
   let reads = 0;
-  const slowRefresh = async () => { reads++; await tick(3000); };
-  const send = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize: 50 }), 200, slowRefresh);
+  const never = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize: 50 }), 200, async () => { reads++; await new Promise(() => {}); });
   const t0 = Date.now();
-  await assert.rejects(send([record(Buffer.from("x".repeat(500)))]), (err) => err.tooLarge);
-  assert.ok(Date.now() - t0 < 1000, `the re-read held the request ${Date.now() - t0} ms`);
-  for (let i = 0; i < 20; i++) await assert.rejects(send([record(Buffer.from("x".repeat(500)))]));
+  await assert.rejects(never([record(Buffer.from("x".repeat(500)))]), (err) => err instanceof SendError && !err.tooLarge && err.stored === 0 && /could not be read again/.test(err.message));
+  assert.ok(Date.now() - t0 < 2000, `the re-read held the request ${Date.now() - t0} ms`);
+  // A read that fails confirms nothing either.
+  const failing = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize: 50 }), 200, async () => false);
+  await assert.rejects(failing([record(Buffer.from("x".repeat(500)))]), (err) => err instanceof SendError && !err.tooLarge);
+  // Twenty refused requests inside one second: one read, shared.
+  reads = 0;
+  const send = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize: 50 }), 5000, async () => (reads++, true));
+  await Promise.all(Array.from({ length: 20 }, () => assert.rejects(send([record(Buffer.from("x".repeat(500)))]), (err) => err.tooLarge)));
   assert.equal(reads, 1, "senders made the connector read the stream once per request");
-  await tick(1050);
-  await assert.rejects(send([record(Buffer.from("x".repeat(500)))]));
-  assert.equal(reads, 2);
+  assert.equal(js.calls.length, 0);
 });
 
 test("NATS: shutdown stops a request between windows and during one", async () => {

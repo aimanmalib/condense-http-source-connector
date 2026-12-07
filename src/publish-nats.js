@@ -126,24 +126,44 @@ export async function publishRecords(js, headers, records, nats, { deadline = In
 
 // The driver's send: while the connection is down the client would buffer a publish and send it after a reconnect,
 // possibly long after the request was answered 503; refusing at once avoids adding to that. `timeoutMs` is the deadline
-// of the whole call; `signal` (shutdown) stops it between windows and during one. When the size check refuses a record
-// only because of the stream's max_msg_size, the stream is read again (`refresh`) and the check repeated once, so a
-// limit an operator just raised does not give stale refusals. The read is bounded by the time left to the deadline, and
-// happens at most once a second per process, so senders cannot make the connector call the JetStream API per request.
+// of the whole call; `signal` (shutdown) stops it between windows and during one.
+// A 422 tells a sender never to send the record again, so a refusal that rests only on the stream's max_msg_size is
+// answered 422 only after the stream was read again, by a read that STARTED after this request was refused: an operator
+// may have just raised the limit. `refresh()` resolves true when it read the stream. Reads are shared between the
+// requests waiting for one and start at most once a second, so senders cannot make the connector call the JetStream API
+// per request. A request whose deadline comes before such a read finished fails as "not stored" (503), never as 422.
 export function natsSender(js, headers, nats, isUp, limits = () => ({}), timeoutMs = Infinity, refresh = null) {
-  let lastRefresh = -Infinity;
+  let lastStart = -Infinity; // when the newest read started
+  let confirmed = -Infinity; // start time of the newest read that succeeded
+  let inflight = null;
+  const reread = () => {
+    inflight ??= new Promise((resolve) => setTimeout(resolve, Math.max(0, lastStart + 1000 - Date.now())))
+      .then(() => {
+        const started = (lastStart = Date.now());
+        return Promise.resolve(refresh()).then((ok) => {
+          if (ok) confirmed = started;
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => (inflight = null));
+    return inflight;
+  };
   return async function send(records, signal) {
     if (!isUp()) throw new SendError("NATS connection is down", 0);
     const deadline = Date.now() + timeoutMs;
     try {
       return await publishRecords(js, headers, records, nats, { deadline, limits: limits(), signal });
     } catch (err) {
-      if (!err.byStream || !refresh || Date.now() - lastRefresh < 1000) throw err;
-      lastRefresh = Date.now();
-      let timer;
-      const late = new Promise((resolve) => (timer = setTimeout(resolve, Math.max(0, deadline - Date.now()))));
-      await Promise.race([refresh(), late]);
-      clearTimeout(timer);
+      if (!err.byStream || !refresh) throw err;
+      const refused = Date.now();
+      while (confirmed < refused) {
+        const left = deadline - Date.now();
+        if (left <= 0 || signal?.aborted) throw new SendError("NATS: the stream's max_msg_size could not be read again before PUBLISH_TIMEOUT_MS; nothing was published", 0);
+        let timer;
+        const late = Number.isFinite(left) ? new Promise((resolve) => (timer = setTimeout(resolve, left))) : new Promise(() => {});
+        await Promise.race([reread(), late]);
+        clearTimeout(timer);
+      }
       return publishRecords(js, headers, records, nats, { deadline, limits: limits(), signal });
     }
   };
@@ -178,7 +198,8 @@ export async function natsDriver({ cfg, log, metrics, signal }) {
   // stream's max_msg_size (read at start and again after every reconnect).
   let maxMsgSize = stream.config.max_msg_size ?? -1;
   const limits = () => ({ maxPayload: nc.info?.max_payload ?? 0, maxMsgSize });
-  const refresh = () => jsm.streams.info(nats.stream).then((info) => (maxMsgSize = info.config.max_msg_size ?? -1), () => undefined);
+  // Resolves true when the stream was read (natsSender answers 422 on the stream's limit only after such a read).
+  const refresh = () => jsm.streams.info(nats.stream).then((info) => ((maxMsgSize = info.config.max_msg_size ?? -1), true), () => false);
 
   (async () => {
     for await (const s of nc.status()) {

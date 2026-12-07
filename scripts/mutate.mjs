@@ -23,7 +23,7 @@ const M = {
   ],
   // i: no size check before publishing to NATS (step 17)
   i: [["src/publish-nats.js", "  if (rejected.length) {\n    const err = new SendError(`NATS: record(s)", "  if (false) {\n    const err = new SendError(`NATS: record(s)"]],
-  // k: one Kafka send per request whatever its size, no halving (steps 16 and 21)
+  // k: one Kafka send per request whatever its size, no halving (step 16; step 21 would fail too but runs after it)
   k: [
     ["src/publish-kafka.js", "    let todo = chunks(records, limit);", "    let todo = [[0, records.length]];"],
     ["src/publish-kafka.js", "        if (b - a === 1) throw new SendError(", "        if (true) throw new SendError("],
@@ -31,7 +31,7 @@ const M = {
   // l: one publish for a whole poll response (unit test; step 22 when the broker is slower than in CI)
   l: [["src/poll.js", "        part = items.slice(i, Math.min(items.length, i + this.cfg.sliceRecords));", "        part = items.slice(i);"]],
   // m: no second read of the stream's max_msg_size (unit test; step 24)
-  m: [["src/publish-nats.js", "      if (!err.byStream || !refresh || Date.now() - lastRefresh < 1000) throw err;", "      throw err;"]],
+  m: [["src/publish-nats.js", "      if (!err.byStream || !refresh) throw err;", "      throw err;"]],
   // n: the lowered Kafka batch size is forgotten after each request (step 23)
   n: [["src/publish-kafka.js", "  let limit = batchBytes;\n  return async function send(records, signal) {\n", "  return async function send(records, signal) {\n    let limit = batchBytes;\n"]],
   // o: shutdown does not cut a Kafka chunk in flight (unit test)
