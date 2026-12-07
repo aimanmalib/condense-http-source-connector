@@ -144,8 +144,8 @@ export async function topicMessages(kafka, topic, n, { ms = 60000, quietMs = 200
   const out = [];
   let last = Date.now();
   await consumer.run({
-    eachMessage: async ({ message }) => {
-      out.push(message);
+    eachMessage: async ({ message, partition }) => {
+      out.push({ ...message, partition });
       last = Date.now();
     },
   });
