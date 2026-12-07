@@ -63,6 +63,11 @@ const NATS_AUTH = ["NONE", "JWT_NKEY_FILE", "JWT_NKEY", "NKEY", "TOKEN", "USERNA
 // NATS JetStream as the output. The variable names and values are the ones the Condense NATS connectors use
 // (github.com/condense-io/nats-kafka-source-connector), so one set of settings works for both.
 function nats(env, servers) {
+  // The client library ignores a user name, password or token inside the URL, and a URL in a log line would show it.
+  // The message does not repeat the value.
+  if (servers.some((u) => u.includes("@"))) {
+    throw new ConfigError("NATS_URL cannot carry a user name, password or token; use NATS_AUTH_MECHANISM with NATS_USERNAME and NATS_PASSWORD, or NATS_TOKEN");
+  }
   const missing = ["STREAM_NAME", "NATS_SUBJECT"].filter((n) => !(env[n] || "").trim());
   if (missing.length) throw new ConfigError(`missing required variable(s): ${missing.join(", ")}`);
   const subject = env.NATS_SUBJECT.trim();
@@ -97,8 +102,6 @@ function nats(env, servers) {
   }
   return {
     servers,
-    // Logs never show credentials embedded in a URL.
-    safeServers: servers.map((u) => u.replace(/\/\/[^@/]*@/, "//***@")),
     name: (env.NATS_CLIENT_NAME || "").trim() || "condense-http-source",
     stream: env.STREAM_NAME.trim(),
     subject,
@@ -227,7 +230,7 @@ function oauth2(env) {
   };
 }
 
-const WEBHOOK_ONLY = ["WEBHOOK_PATH", "WEBHOOK_TOKEN", "HMAC_SECRET", "SIGNATURE_HEADER", "SIGNATURE_MAX_AGE_S", "ALLOW_UNAUTHENTICATED", "BODY_FORMAT", "MAX_BODY_BYTES", "MAX_RECORDS_PER_REQUEST", "MAX_IN_FLIGHT", "REQUEST_TIMEOUT_MS", "IDEMPOTENCY_HEADER", "FORWARD_HEADERS"];
+const WEBHOOK_ONLY = ["WEBHOOK_PATH", "WEBHOOK_TOKEN", "HMAC_SECRET", "SIGNATURE_HEADER", "SIGNATURE_MAX_AGE_S", "ALLOW_UNAUTHENTICATED", "BODY_FORMAT", "MAX_BODY_BYTES", "MAX_RECORDS_PER_REQUEST", "MAX_IN_FLIGHT", "MAX_CONNECTIONS", "REQUEST_TIMEOUT_MS", "IDEMPOTENCY_HEADER", "FORWARD_HEADERS"];
 const POLL_ONLY = ["POLL_URL", "POLL_INTERVAL", "POLL_METHOD", "POLL_BODY", "POLL_HEADERS", "HTTP_TIMEOUT_MS", "HTTP_USER_AGENT", "RECORDS_PATH", "ID_FIELD", "POLL_EMIT", "POLL_REMEMBER", "POLL_MAX_BACKOFF", "POLL_MAX_BYTES", "OAUTH2_TOKEN_URL", "OAUTH2_CLIENT_ID", "OAUTH2_CLIENT_SECRET", "OAUTH2_SCOPE", "OAUTH2_AUDIENCE", "OAUTH2_AUTH_METHOD"];
 
 function webhook(env) {
@@ -253,10 +256,14 @@ function webhook(env) {
     idempotencyHeader,
     forwardHeaders: forwardHeaders(env.FORWARD_HEADERS, signatureHeader, idempotencyHeader),
     bodyFormat: oneOf(env, "BODY_FORMAT", ["auto", "ndjson", "json-array", "single"], "auto"),
-    maxBodyBytes: int(env, "MAX_BODY_BYTES", 1048576, 1),
+    // Capped well below what a Buffer can hold; a body beyond 256 MiB is not a webhook.
+    maxBodyBytes: int(env, "MAX_BODY_BYTES", 1048576, 1, 268435456),
     maxRecords: int(env, "MAX_RECORDS_PER_REQUEST", 10000, 1),
+    // Requests past authentication and parsing that are being published at once.
     maxInFlight: int(env, "MAX_IN_FLIGHT", 32, 1),
-    requestTimeoutMs: int(env, "REQUEST_TIMEOUT_MS", 30000, 100),
+    // Open connections, including those still sending a body (server.maxConnections).
+    maxConnections: int(env, "MAX_CONNECTIONS", 128, 1),
+    requestTimeoutMs: int(env, "REQUEST_TIMEOUT_MS", 10000, 100),
   };
 }
 
@@ -296,15 +303,32 @@ function poll(env, version) {
   };
 }
 
+// Every setting of one broker. Without TARGET_BROKER a setting of the broker that is not used is refused (it would be
+// silently unused); with TARGET_BROKER the environment is expected to hold both sets, and it is ignored with a warning.
+const NATS_VARS = ["STREAM_NAME", "NATS_SUBJECT", "NATS_CLIENT_NAME", "NATS_AUTH_MECHANISM", "NATS_CREDS_FILE", "NATS_CREDS", "NATS_JWT", "NATS_NKEY", "NATS_USER_SEED", "NATS_TOKEN", "NATS_USERNAME", "NATS_PASSWORD", "NATS_TLS_ENABLED", "NATS_TLS_CA", "NATS_TLS_MODE", "NATS_TLS_CERT", "NATS_TLS_KEY", "NATS_TLS_INSECURE_SKIP_VERIFY"];
+const KAFKA_VARS = ["OUTPUT_TOPIC", "KAFKA_TOPIC", "KAFKA_USERNAME", "KAFKA_PASSWORD", "KAFKA_SASL_MECHANISM", "KAFKA_SSL", "KAFKA_CLIENT_ID"];
+
 export function loadConfig(env, version = "0.0.0") {
   const natsServers = list(env.NATS_URL);
   const brokers = list(env.KAFKA_BROKERS || env.KAFKA_BOOTSTRAP_SERVERS);
-  if (natsServers.length && brokers.length) throw new ConfigError("set NATS_URL or KAFKA_BROKERS (KAFKA_BOOTSTRAP_SERVERS), not both: one connector writes to one broker");
+  // A platform may set the variables of both brokers for every connector: TARGET_BROKER then says which one this
+  // connector writes to (the same rule as SOURCE_BROKER in condense-http-sink-connector).
+  const chosen = (env.TARGET_BROKER || "").trim().toLowerCase();
+  if (chosen && !["kafka", "nats"].includes(chosen)) throw new ConfigError(`TARGET_BROKER must be kafka or nats, got "${env.TARGET_BROKER}"`);
+  if (!chosen && natsServers.length && brokers.length) {
+    throw new ConfigError("both NATS_URL and KAFKA_BROKERS are set: set TARGET_BROKER=nats or TARGET_BROKER=kafka to say which one this connector writes to");
+  }
   if (!natsServers.length && !brokers.length) throw new ConfigError("set NATS_URL (NATS JetStream) or KAFKA_BROKERS (Apache Kafka; alias KAFKA_BOOTSTRAP_SERVERS)");
-  const output = natsServers.length ? "nats" : "kafka";
-  const foreign = output === "nats" ? ["OUTPUT_TOPIC", "KAFKA_TOPIC", "KAFKA_USERNAME", "KAFKA_PASSWORD"] : ["STREAM_NAME", "NATS_SUBJECT", "NATS_AUTH_MECHANISM"];
-  for (const name of foreign) {
-    if ((env[name] || "").trim()) throw new ConfigError(`${name} is a ${output === "nats" ? "Kafka" : "NATS"} setting, but the output is ${output === "nats" ? "NATS (NATS_URL)" : "Kafka (KAFKA_BROKERS)"}`);
+  if (chosen === "nats" && !natsServers.length) throw new ConfigError("TARGET_BROKER=nats needs NATS_URL");
+  if (chosen === "kafka" && !brokers.length) throw new ConfigError("TARGET_BROKER=kafka needs KAFKA_BROKERS");
+  const output = chosen || (natsServers.length ? "nats" : "kafka");
+  const warnings = [];
+  const unused = output === "nats" ? [...KAFKA_VARS, ...(brokers.length ? ["KAFKA_BROKERS"] : [])] : [...NATS_VARS, ...(natsServers.length ? ["NATS_URL"] : [])];
+  for (const name of unused) {
+    if (!(env[name] || "").trim()) continue;
+    const message = `${name} is a ${output === "nats" ? "Kafka" : "NATS"} setting, but the output is ${output === "nats" ? "NATS" : "Kafka"}`;
+    if (!chosen) throw new ConfigError(message);
+    warnings.push(`${message} (ignored: TARGET_BROKER=${chosen})`);
   }
 
   const mode = oneOf(env, "MODE", ["webhook", "poll"], "webhook");
@@ -318,6 +342,7 @@ export function loadConfig(env, version = "0.0.0") {
   return {
     mode,
     output,
+    warnings,
     nats: output === "nats" ? nats(env, natsServers) : null,
     kafka: output === "kafka" ? kafka(env, brokers) : null,
     keyField: dotPath(env, "KEY_FIELD"),

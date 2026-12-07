@@ -5,15 +5,19 @@
 First release.
 
 - `MODE=webhook`: `POST` records to one path; answered `200 {"accepted":n}` only after the broker stored all n, else
-  `503` with `Retry-After: 5`. Bearer token (`WEBHOOK_TOKEN`), the HMAC signature of `condense-http-sink-connector`
-  (`HMAC_SECRET`, checked over the bytes on the wire), or both; no authentication only with `ALLOW_UNAUTHENTICATED=true`.
+  `503` with `Retry-After: 5`, or `422` for a record larger than the broker accepts. Bearer token (`WEBHOOK_TOKEN`), the
+  HMAC signature of `condense-http-sink-connector` (`HMAC_SECRET`, checked over the bytes on the wire), or both; the
+  token and the signature header are checked before the body is read. No authentication only with
+  `ALLOW_UNAUTHENTICATED=true`.
 - Body formats: ndjson, JSON array (each element stored as its exact text), or the whole body as one record (binary too);
-  gzip with the inflated size limited while inflating. Limits for body size, records per request, requests in flight
-  and body arrival time.
+  gzip with the inflated size limited while inflating. Limits for body size, records per request (enforced while
+  splitting), requests publishing at once, open connections and body arrival time.
 - `MODE=poll`: calls an HTTP API on an interval, with headers or OAuth 2.0 client credentials, `ETag`, a dot path to the
-  records, and publishing only records whose content changed per `ID_FIELD`. Backs off on failures and honours
-  `Retry-After`. A batch the broker did not take is held and published before the next call.
+  records, and publishing only records whose content changed per `ID_FIELD` (or every record of every poll). Backs off
+  on failures and honours `Retry-After`. A batch the broker did not take is held in memory and published before the
+  next call; a record the broker will never take is dropped and counted.
 - Output to NATS JetStream (waits for each PubAck, `Nats-Expected-Stream`, `Nats-Msg-Id` for deduplication, optional
-  subject per record key; the stream is checked, never created) or Kafka (idempotent producer, `acks=-1`, record key from
-  `KEY_FIELD`, `Http-Dedup-Id` header).
+  subject per record key; the stream is checked, never created) or Kafka (`acks=-1`, not idempotent, one send at a
+  time, record key from `KEY_FIELD`, `Http-Dedup-Id` header). `TARGET_BROKER` chooses when both brokers' settings are
+  present.
 - `/healthz`, `/readyz`, Prometheus metrics on a separate port, graceful shutdown on SIGTERM.

@@ -44,7 +44,7 @@ export function publisher(driver, { retries, backoffMs }, { metrics, log, sleep 
       if (signal?.aborted) break;
       attempts++;
       try {
-        const r = await driver.send(records.slice(done));
+        const r = await driver.send(records.slice(done), signal);
         duplicates += r.duplicates || 0;
         metrics?.published(mode, records.length);
         return { duplicates };

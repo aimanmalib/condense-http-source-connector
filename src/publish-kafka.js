@@ -1,6 +1,9 @@
-// Apache Kafka as the output: an idempotent producer with acks=-1 (every in-sync replica), one `send` per request with
-// all its records, and its answer waited for. Kafka has no broker-side dedup across sends, so every record carries the
-// Http-* headers (Http-Dedup-Id among them when there is one) and a consumer can drop the copies a retry made.
+// Apache Kafka as the output: acks=-1 (every in-sync replica), one `send` per request with all its records, and its
+// answer waited for. The producer is NOT idempotent: kafkajs keeps the idempotent producer's sequence numbers in the
+// client and moves them back after any error, including a timeout after which the broker had already written the batch;
+// the next batch on that partition can then be acknowledged as a duplicate and never stored (a 200 for a lost record).
+// Without idempotence a retry can store a copy instead; every record carries the Http-* headers (Http-Dedup-Id when
+// there is one) so a consumer can drop such copies.
 import { SendError } from "./publish.js";
 import { untilReady } from "./startup.js";
 
@@ -9,6 +12,54 @@ import { untilReady } from "./startup.js";
 const PERMANENT = /AUTHORIZATION_FAILED|SASL_AUTHENTICATION_FAILED|UNSUPPORTED_SASL_MECHANISM/;
 export const permanentKafkaError = (err) => PERMANENT.test(err?.type || "") || /SASLAuthentication/.test(err?.name || "");
 const TOO_LARGE = /MESSAGE_TOO_LARGE|RECORD_LIST_TOO_LARGE/;
+
+const sendError = (err) => {
+  const why = err?.type || err?.message || String(err);
+  return Object.assign(new SendError(`Kafka: ${why}`, 0), { tooLarge: TOO_LARGE.test(why) });
+};
+
+// One send at a time, in arrival order. A caller waits at most `timeoutMs` for the sends before its own, and its own
+// send then has `timeoutMs` from the moment it starts. A send whose caller was already answered (it waited too long, or
+// the connector is stopping) is skipped, never sent late. When a caller stops waiting for a running send, the next send
+// still starts only after that one settled. `produce(records)` does the actual send; `onFail()` is called when a send
+// that started fails or times out (not when it was too large, or never started).
+export function sendQueue(produce, timeoutMs, onFail = () => {}) {
+  let tail = Promise.resolve();
+  return function send(records, signal) {
+    return new Promise((resolve, reject) => {
+      let state = "queued"; // queued | running | answered
+      let timer;
+      const finish = (fn, value) => {
+        if (state === "answered") return;
+        state = "answered";
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        fn(value);
+      };
+      const onAbort = () => state === "queued" && finish(reject, new SendError("stopping before the send started", 0));
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+      timer = setTimeout(() => state === "queued" && finish(reject, new SendError(`waited PUBLISH_TIMEOUT_MS (${timeoutMs} ms) for earlier sends`, 0)), timeoutMs);
+      tail = tail.then(async () => {
+        if (state !== "queued") return;
+        state = "running";
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (state === "running") onFail();
+          finish(reject, new SendError(`Kafka: no answer within PUBLISH_TIMEOUT_MS (${timeoutMs} ms)`, 0));
+        }, timeoutMs);
+        try {
+          await produce(records);
+          finish(resolve, { duplicates: 0 });
+        } catch (err) {
+          const e = sendError(err);
+          if (!e.tooLarge && state === "running") onFail();
+          finish(reject, e);
+        }
+      });
+    });
+  };
+}
 
 // kafkajs header values are strings or Buffers; several values of one name become an array.
 export function kafkaMessage(r) {
@@ -32,13 +83,12 @@ export async function kafkaDriver({ cfg, log, metrics, signal }) {
     requestTimeout: publish.timeoutMs,
     logLevel: logLevel.ERROR,
   });
-  // The idempotent producer keeps sequence numbers per partition, so a send that kafkajs retries internally is not
-  // written twice. Its internal retries are few and short: the connector's own PUBLISH_RETRIES and PUBLISH_TIMEOUT_MS
-  // decide how long a request waits.
-  // The topic must exist: a typo in OUTPUT_TOPIC must not create a new topic on brokers that allow auto-creation.
-  // The default partitioner is the Java client's (murmur2), so a key lands on the partition other clients expect.
+  // Not idempotent (see the top of this file). One request in flight per broker connection keeps kafkajs's own retries
+  // from reordering a partition. The topic must exist: a typo in OUTPUT_TOPIC must not create a new topic on brokers
+  // that allow auto-creation. The default partitioner is the Java client's (murmur2), so a key lands on the partition
+  // other clients expect. kafkajs's internal retries are few and short: PUBLISH_RETRIES and PUBLISH_TIMEOUT_MS decide.
   const producer = client.producer({
-    idempotent: true,
+    idempotent: false,
     maxInFlightRequests: 1,
     allowAutoTopicCreation: false,
     createPartitioner: Partitioners.DefaultPartitioner,
@@ -60,45 +110,30 @@ export async function kafkaDriver({ cfg, log, metrics, signal }) {
   let up = true;
   metrics.up = true;
   const setUp = (v) => (up = metrics.up = v);
-  producer.on(producer.events.DISCONNECT, () => setUp(false));
-  // kafkajs reconnects only when there is something to send, so /readyz would stay 503 after an outage until a request
-  // got through, and a load balancer that waits for /readyz would never send one. While down, the topic's metadata is
-  // asked for every 5 s; an answer means the brokers are back.
+  // kafkajs reports no lost broker connection while nothing is sent: /readyz turns 503 only after a send failed or
+  // timed out. While
+  // down, the topic's metadata is asked for every 5 s; an answer means the brokers are back, and /readyz is 200 again.
   const probe = setInterval(() => {
     if (!up) admin.fetchTopicMetadata({ topics: [kafka.topic] }).then(() => setUp(true), () => undefined);
   }, 5000);
   probe.unref();
   log(`publishing to Kafka topic ${kafka.topic} at ${kafka.brokers.join(", ")}`);
 
-  // One send at a time: concurrent sends on one idempotent producer can reach a partition out of sequence. The next send
-  // starts when the previous one settled, even when its caller stopped waiting for it (PUBLISH_TIMEOUT_MS).
-  let queue = Promise.resolve();
-  function send(records) {
-    const sending = queue.then(() => producer.send({ topic: kafka.topic, acks: -1, timeout: publish.timeoutMs, messages: records.map(kafkaMessage) }));
-    queue = sending.catch(() => undefined);
-    let timer;
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`no answer within PUBLISH_TIMEOUT_MS (${publish.timeoutMs} ms)`)), publish.timeoutMs);
-    });
-    return Promise.race([sending, timeout]).then(
-      () => {
-        clearTimeout(timer);
-        setUp(true);
-        return { duplicates: 0 };
-      },
-      (err) => {
-        clearTimeout(timer);
-        const why = err.type || err.message;
-        const tooLarge = TOO_LARGE.test(why);
-        if (!tooLarge) setUp(false);
-        throw Object.assign(new SendError(`Kafka: ${why}`, 0), { tooLarge });
-      },
-    );
-  }
+  const send = sendQueue(
+    async (records) => {
+      await producer.send({ topic: kafka.topic, acks: -1, timeout: publish.timeoutMs, messages: records.map(kafkaMessage) });
+      setUp(true);
+    },
+    publish.timeoutMs,
+    () => setUp(false),
+  );
 
-  async function close() {
+  async function close(ms) {
     clearInterval(probe);
-    await Promise.all([producer.disconnect(), admin.disconnect()]).catch(() => undefined);
+    let timer;
+    const late = new Promise((resolve) => (timer = setTimeout(resolve, ms)));
+    await Promise.race([Promise.all([producer.disconnect(), admin.disconnect()]).catch(() => undefined), late]);
+    clearTimeout(timer);
   }
 
   return { send, isUp: () => up, close };

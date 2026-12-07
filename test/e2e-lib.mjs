@@ -2,6 +2,7 @@
 // Kafka. Not part of `npm test`.
 import { spawn, execFileSync } from "node:child_process";
 import http from "node:http";
+import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import assert from "node:assert/strict";
 
@@ -95,6 +96,23 @@ export function slowPost(url, body, headers = {}) {
   return { answer, finish: () => req.end(body.slice(half)) };
 }
 
+// Headers sent and one byte of a 1000-byte body, never more: resolves with the status line the server answered before
+// the body (or "" when it waited for the body), within `ms`. The socket is returned open.
+export function headersOnly(url, headers, ms = 1500) {
+  const u = new URL(url);
+  return new Promise((resolve) => {
+    const s = net.connect(Number(u.port), u.hostname);
+    let got = "";
+    const done = () => resolve({ answer: got.split("\r\n")[0], socket: s });
+    s.on("data", (d) => (got += d));
+    s.on("error", () => {});
+    s.on("close", done);
+    setTimeout(done, ms);
+    const lines = Object.entries({ host: "x", "content-length": "1000", ...headers }).map(([k, v]) => `${k}: ${v}`);
+    s.write(`POST ${u.pathname} HTTP/1.1\r\n${lines.join("\r\n")}\r\n\r\n{`);
+  });
+}
+
 export const docker = (...args) => execFileSync("docker", args, { stdio: ["ignore", "pipe", "pipe"] }).toString();
 
 // Every message of a stream, in stream order: {seq, subject, data (Buffer), header(name)}.
@@ -131,4 +149,3 @@ export async function topicMessages(kafka, topic, n, { ms = 60000, quietMs = 200
 }
 
 export const kafkaHeader = (m, name) => (m.headers?.[name] === undefined ? undefined : String(m.headers[name]));
-export const median = (list) => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)];

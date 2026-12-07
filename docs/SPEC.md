@@ -108,9 +108,10 @@ Calls `POLL_URL` every `POLL_INTERVAL` (Go-style duration, default `30s`, minimu
 
 | Mode | `Nats-Msg-Id` (NATS) / `Http-Dedup-Id` header (both brokers) |
 |---|---|
-| webhook, request has an idempotency key (`IDEMPOTENCY_HEADER`, default `idempotency-key`) | `<sha256hex(key) first 32>-<record index>` |
+| webhook, request has an idempotency key (`IDEMPOTENCY_HEADER`, default `idempotency-key`) | `<sha256hex(key + "\n" + record index + "\n" + record bytes) first 32>` |
 | webhook, no key | none: every request is new records |
-| poll with `ID_FIELD` | `<sha256hex(id + "\n" + record text) first 32>` |
+| poll with `ID_FIELD`, `POLL_EMIT=changed` | `<sha256hex(id + "\n" + record text) first 32>` |
+| poll with `ID_FIELD`, `POLL_EMIT=all` | `<sha256hex(id + "\n" + poll time (ms) + "\n" + place in the response + "\n" + record text) first 32>`: every poll is stored; a held batch keeps its time, so its retries collapse |
 | poll without `ID_FIELD` | none |
 
 ## 5. Operations
@@ -152,27 +153,49 @@ End to end against a real NATS server and a real Kafka broker (run in the `berat
 
 ## Deviations (0.1.0 as built)
 
-What the code does where this contract is silent, contradictory or was changed, and why.
+What the code does where this contract is silent, was found unsafe, or was changed after review, and why.
 
 1. **Settings added**: `PUBLISH_BACKOFF_MS` (200), `PUBLISH_TIMEOUT_MS` (5000), `POLL_MAX_BYTES` (10 MiB; a poll
-   response is otherwise unbounded memory), `METRICS_HOST`. A setting of the other mode, or of the other broker, is
-   refused with exit code 2 instead of being ignored. `NATS_TLS_INSECURE_SKIP_VERIFY=true` is refused, as in the sink.
-2. **`MAX_IN_FLIGHT` counts a request from the first byte of its body read**, not only while publishing. Otherwise
-   bodies being read are unbounded memory (§5 "no unbounded memory"). Cost: slow senders take slots, for at most
-   `REQUEST_TIMEOUT_MS`.
-3. **Token-only authentication is checked before the body is read** (a request without the token costs no body read).
-   With `HMAC_SECRET` set, both checks run after the body, every time, so §2 "same timing" holds between them.
-4. **413 when a record is larger than the broker accepts** (NATS `max_payload`, Kafka `MESSAGE_TOO_LARGE`), without
-   retries: a 503 would make the sender retry for ever. **400** for an idempotency key that is not 1–256 visible ASCII
-   characters, and for a `Content-Type` with control characters (both end up in record headers).
-5. **`MODE=poll` also serves `/healthz` and `/readyz` on `PORT`** (§2 defines them for the webhook only).
-6. **Poll, broker failure**: the batch is held, published first on the next tick at `POLL_INTERVAL` (no backoff), and the
-   API is not called while it is held. Backoff (§3) applies to API failures only. A poll response that is not JSON or
-   has no array is a failed poll and backs off like an API failure.
-7. **`Retry-After` is honoured up to one day** when it is longer than the current backoff (§3 sets no cap).
-8. **Contradiction, `POLL_EMIT=all` with `ID_FIELD`**: §3 says every record of every poll is published; §4 gives such
-   records a dedup id from id + content. Both are implemented: every record is published, and on NATS the stream drops an
-   unchanged repeat within its duplicate window. The safer reading was kept (no duplicates after a restart).
-9. **`auto` also takes `application/x-jsonlines` and `application/jsonlines`** as ndjson.
-10. **`Http-Record-Id`** is percent-encoded when the id is not printable ASCII (a JSON string id can hold line breaks,
+   response is otherwise unbounded memory), `METRICS_HOST`, `MAX_CONNECTIONS` (128), and `TARGET_BROKER`
+   (`nats`|`kafka`, the sink 0.6.0's `SOURCE_BROKER` rule: needed only when both `NATS_URL` and `KAFKA_BROKERS` are set;
+   without it any setting of the unused broker is refused, with it they are ignored with a warning). A setting of the
+   other mode is refused. `NATS_TLS_INSECURE_SKIP_VERIFY=true` and a `NATS_URL` with credentials are refused, as in the
+   sink. `MAX_BODY_BYTES` is capped at 256 MiB.
+2. **Kafka producer is not idempotent** (§1 said "idempotent"). kafkajs moves the idempotent producer's sequence numbers
+   back after any error, including a timeout after which the broker had written the batch; the next batch of the same
+   size on that partition can then be acknowledged as a duplicate and never stored, i.e. a 200 for a lost record. With
+   `acks=-1` and no idempotence a retry stores a copy instead, marked with `Http-Dedup-Id`. Sends run one at a time; a
+   send's timeout starts when it starts; a send whose request was already answered is skipped.
+3. **Webhook dedup id includes the record bytes** (§4 table updated): `sha256(key)-index` let a reused key with a
+   different body be answered 200 while NATS dropped it as a duplicate.
+4. **Authentication before the body.** The bearer token, when set, is always checked before a byte of the body is read,
+   also together with `HMAC_SECRET`; so with both set, a wrong token and a wrong HMAC get the same 401 body but not the
+   same timing (§2 "same timing" holds only between failures checked at the same point). With `HMAC_SECRET`, the
+   signature header's presence, format and age are checked before the body; only the HMAC needs it.
+5. **`MAX_IN_FLIGHT` counts only requests past authentication and parsing** (publishing). Bodies being read are bounded
+   by `MAX_CONNECTIONS` and `REQUEST_TIMEOUT_MS`, whose default is 10000 (§2 said 30000). With `HMAC_SECRET` only, a
+   sender without the secret can hold up to `MAX_CONNECTIONS` connections for `REQUEST_TIMEOUT_MS` each.
+6. **422 when a record is larger than the broker accepts** (NATS `max_payload`, the stream's `max_msg_size` = JetStream
+   API error 10054, Kafka `MESSAGE_TOO_LARGE`/`RECORD_LIST_TOO_LARGE`), without retries: the sink retries 413 and 503
+   for ever and treats 422 as a bad record. 413 stays for a body over `MAX_BODY_BYTES` or too many records. **400** for
+   an idempotency key that is not 1–256 visible ASCII characters and for a `Content-Type` with control characters.
+7. **Records per request are counted while splitting**: the body is refused at record `MAX_RECORDS_PER_REQUEST + 1`
+   without parsing the rest. Array elements are validated one at a time.
+8. **ndjson**: only empty lines and lines of spaces, tabs and carriage returns are skipped (§2 "non-empty line").
+9. **`MODE=poll` also serves `/healthz` and `/readyz` on `PORT`** (§2 defines them for the webhook only).
+10. **Poll, broker failure**: the batch is held, published first on the next tick at `POLL_INTERVAL` (no backoff), and
+    the API is not called while it is held. Backoff (§3) applies to API failures, and to a response that is not JSON or
+    has no array. A record the broker will never take is dropped, logged and counted
+    (`condense_http_source_records_dropped_total{reason="too_large"}`) so the rest of the batch and polling go on. A
+    held batch is lost at shutdown; the number is logged.
+11. **Poll, `POLL_EMIT=changed`**: an id that appears more than once in one response is published once, as its last
+    occurrence. **`POLL_EMIT=all`**: every poll is stored (§4 table), repeats within a response included.
+12. **`Retry-After` is honoured up to one day** when it is longer than the current backoff (§3 sets no cap).
+13. **`auto` also takes `application/x-jsonlines` and `application/jsonlines`** as ndjson.
+14. **`Http-Record-Id`** is percent-encoded when the id is not printable ASCII (a JSON string id can hold line breaks,
     which a NATS header cannot carry).
+15. **Kafka `/readyz`** turns 503 only after a send failed: kafkajs reports no lost connection while nothing is sent.
+16. **Shutdown** gives closing the broker connection what is left of `SHUTDOWN_GRACE_MS` (at least 1 s), then closes it
+    without draining, so a broker that is down cannot hold the exit.
+17. **Logs**: at most one 401 line per second, with the count left out; text from outside (OAuth error, record ids) is
+    escaped; request paths and header values are not logged.

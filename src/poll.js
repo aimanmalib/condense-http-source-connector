@@ -87,7 +87,7 @@ export class Poller {
     this.sleep = sleep;
     this.memory = new Memory(cfg.remember);
     this.etag = null;
-    this.pending = null; // {records, selected, etag}: fetched, not yet stored
+    this.pending = null; // {items, etag}: fetched, not yet stored
     this.backoffMs = 0; // 0 = not backing off
     this.tokens = cfg.oauth2 ? new TokenSource(cfg.oauth2, fetch, { timeoutMs: cfg.timeoutMs, now }) : null;
   }
@@ -146,34 +146,66 @@ export class Poller {
     return { texts: responseRecords(body, this.cfg.recordsPath), etag: res.headers.get("etag") };
   }
 
-  // The records of one response that are to be published: with ID_FIELD and POLL_EMIT=changed, only those whose
-  // content differs from what was last published for their id.
+  // The records of one response that are to be published. With ID_FIELD and POLL_EMIT=changed: one per id (its last
+  // occurrence in the response), and only when its content differs from what was last published for that id. With
+  // POLL_EMIT=all: every record, its dedup id tied to this poll (time and place) so each poll is stored.
   #select(texts, receivedAt) {
     const { cfg } = this;
     const base = [["Http-Source", "poll"], ["Http-Received-At", new Date(receivedAt).toISOString()], ["Http-Url", headerSafe(cfg.recordUrl)]];
-    const records = [];
-    const selected = [];
-    const seen = new Set();
-    for (const text of texts) {
-      const id = cfg.idField ? fieldText(text, cfg.idField) : null;
-      const dedupId = id === null ? null : pollDedupId(id, text);
-      if (dedupId) {
-        if (seen.has(dedupId)) continue; // the same record twice in one response
-        seen.add(dedupId);
-        if (cfg.emit === "changed" && this.memory.get(id) === dedupId) continue;
-      }
+    const ids = texts.map((text) => (cfg.idField ? fieldText(text, cfg.idField) : null));
+    const last = new Map();
+    ids.forEach((id, i) => id !== null && last.set(id, i));
+    const items = [];
+    texts.forEach((text, i) => {
+      const id = ids[i];
+      let dedupId = null;
+      if (id !== null && cfg.emit === "changed") {
+        if (last.get(id) !== i) return;
+        dedupId = pollDedupId(id, text);
+        if (this.memory.get(id) === dedupId) return;
+      } else if (id !== null) dedupId = pollDedupId(id, text, { at: receivedAt, index: i });
       const headers = id === null ? base : [...base, ["Http-Record-Id", headerSafe(id)]];
-      records.push(record(Buffer.from(text, "utf8"), { key: fieldText(text, this.keyField), headers, dedupId }));
-      selected.push({ id, dedupId });
-    }
-    return { records, selected };
+      items.push({ id, dedupId, record: record(Buffer.from(text, "utf8"), { key: fieldText(text, this.keyField), headers, dedupId }) });
+    });
+    return items;
   }
 
-  // Called only after the broker stored the batch.
-  #stored(batch) {
-    for (const { id, dedupId } of batch.selected) if (id !== null) this.memory.set(id, dedupId);
-    if (batch.etag !== undefined) this.etag = batch.etag;
-    this.pending = null;
+  #remember(items) {
+    if (this.cfg.emit !== "changed") return;
+    for (const { id, dedupId } of items) if (id !== null) this.memory.set(id, dedupId);
+  }
+
+  // Publishes a batch. Resolves true when every record was stored (or dropped as too large for the broker), false when
+  // the broker failed: then `batch.items` holds what is left, in order. Records are remembered only once stored.
+  async #deliver(batch, signal) {
+    try {
+      await this.publish(batch.items.map((i) => i.record), "poll", signal);
+      this.#remember(batch.items);
+      return true;
+    } catch (err) {
+      if (!(err instanceof PublishError)) throw err;
+      if (!err.tooLarge) return false;
+    }
+    // A record the broker will never take must not hold up the others for ever: find it by publishing one at a time.
+    while (batch.items.length) {
+      const item = batch.items[0];
+      try {
+        await this.publish([item.record], "poll", signal);
+        this.#remember([item]);
+      } catch (err) {
+        if (!(err instanceof PublishError)) throw err;
+        if (!err.tooLarge) return false;
+        this.metrics.dropped("too_large");
+        this.log(`dropped a polled record larger than the broker accepts${item.id === null ? "" : ` (id ${JSON.stringify(item.id.slice(0, 64))})`}`);
+      }
+      batch.items.shift();
+    }
+    return true;
+  }
+
+  // Records fetched and not yet stored (held for the next tick).
+  held() {
+    return this.pending?.items.length ?? 0;
   }
 
   #failed(err) {
@@ -189,15 +221,13 @@ export class Poller {
   async tick(signal = new AbortController().signal) {
     const interval = this.cfg.intervalMs;
     if (this.pending) {
-      try {
-        await this.publish(this.pending.records, "poll", signal);
-      } catch (err) {
-        if (!(err instanceof PublishError)) throw err;
+      const n = this.held();
+      if (!(await this.#deliver(this.pending, signal))) {
         this.metrics.poll("failed");
         return { outcome: "failed", delayMs: interval, published: 0 };
       }
-      const n = this.pending.records.length;
-      this.#stored(this.pending);
+      this.etag = this.pending.etag;
+      this.pending = null;
       this.log(`published ${n} record(s) held from an earlier poll`);
     }
     const receivedAt = this.now();
@@ -213,21 +243,17 @@ export class Poller {
       this.metrics.poll("not_modified");
       return { outcome: "not_modified", delayMs: interval, published: 0 };
     }
-    const batch = { ...this.#select(got.texts, receivedAt), etag: got.etag ?? null };
-    if (batch.records.length) {
-      try {
-        await this.publish(batch.records, "poll", signal);
-      } catch (err) {
-        if (!(err instanceof PublishError)) throw err;
-        this.pending = batch;
-        this.metrics.poll("failed");
-        this.log(`holding ${batch.records.length} record(s) until the broker takes them`);
-        return { outcome: "failed", delayMs: interval, published: 0 };
-      }
+    const batch = { items: this.#select(got.texts, receivedAt), etag: got.etag ?? null };
+    const n = batch.items.length;
+    if (n && !(await this.#deliver(batch, signal))) {
+      this.pending = batch;
+      this.metrics.poll("failed");
+      this.log(`holding ${batch.items.length} record(s) until the broker takes them`);
+      return { outcome: "failed", delayMs: interval, published: 0 };
     }
-    this.#stored(batch);
+    this.etag = batch.etag; // kept only once the response's records are stored
     this.metrics.poll("ok");
-    return { outcome: "ok", delayMs: interval, published: batch.records.length };
+    return { outcome: "ok", delayMs: interval, published: n };
   }
 
   // Polls until `stopping` fires; the tick in progress finishes (its fetch and publish are cut when `hard` fires).

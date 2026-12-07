@@ -22,6 +22,7 @@ try {
   throw err;
 }
 
+for (const warning of cfg.warnings) log(`warning: ${warning}`);
 const metrics = new Metrics(version);
 const stopping = new AbortController(); // no new work from here on
 const hard = new AbortController(); // the shutdown grace is over: what is still publishing gives up
@@ -34,12 +35,14 @@ const publish = async (records, mode, signal) => {
 const isReady = () => Boolean(driver?.isUp());
 
 const handler = cfg.mode === "webhook" ? webhookHandler({ cfg: cfg.webhook, keyField: cfg.keyField, publish, metrics, log, isReady }) : healthHandler(isReady);
-const server = createWebhookServer(handler, cfg.webhook?.requestTimeoutMs);
+const server = createWebhookServer(handler, cfg.webhook?.requestTimeoutMs, cfg.webhook?.maxConnections);
+let poller = null;
 let polling = null;
 
 async function shutdown(signal) {
   if (stopping.signal.aborted) return;
   log(`${signal}: stopping; new requests get 503, in-flight ones have ${cfg.shutdownGraceMs} ms`);
+  const deadline = Date.now() + cfg.shutdownGraceMs;
   stopping.abort();
   handler.stop();
   if (cfg.mode === "webhook") {
@@ -49,10 +52,13 @@ async function shutdown(signal) {
   }
   hard.abort();
   await polling?.catch(() => undefined);
+  const held = poller?.held() ?? 0;
+  if (held) log(`${held} polled record(s) the broker had not taken are dropped: they were held in memory only`);
   server.close();
   server.closeIdleConnections();
   setTimeout(() => server.closeAllConnections(), 1000).unref();
-  if (driver) await driver.close();
+  // Closing the broker connection gets what is left of the grace (at least 1 s): a broker that is down cannot hold it up.
+  if (driver) await driver.close(Math.max(1000, deadline - Date.now()));
   log("stopped");
   process.exit(0);
 }
@@ -78,7 +84,7 @@ async function main() {
   if (stopping.signal.aborted) return;
   if (cfg.mode === "poll") {
     const p = cfg.poll;
-    const poller = new Poller({ cfg: p, keyField: cfg.keyField, publish, log, metrics });
+    poller = new Poller({ cfg: p, keyField: cfg.keyField, publish, log, metrics });
     log(`polling ${p.method} ${p.safeUrl} every ${p.intervalMs / 1000} s${p.idField ? `, ids at ${p.idField.join(".")}, emitting ${p.emit}` : ""}`);
     polling = poller.run(stopping.signal, hard.signal);
     await polling;

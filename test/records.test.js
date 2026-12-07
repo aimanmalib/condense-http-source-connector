@@ -101,12 +101,39 @@ test("subject token: safe values as they are, anything else the first 16 hex dig
   for (const v of ["a.b", "a b", "*", ">", "a".repeat(65), "ü", "", "1.5"]) assert.equal(subjectToken(v), hash(v), v);
 });
 
-test("dedup ids: webhook = sha256(key)[:32]-index; poll = sha256(id + newline + text)[:32]", () => {
+test("dedup ids: webhook = sha256(key, index, bytes)[:32]; poll = sha256(id, text)[:32], plus the poll for POLL_EMIT=all", () => {
   const h = (s) => createHash("sha256").update(s).digest("hex").slice(0, 32);
-  assert.equal(webhookDedupId("req-1", 4), `${h("req-1")}-4`);
+  assert.equal(webhookDedupId("req-1", 4, Buffer.from('{"a":1}')), h('req-1\n4\n{"a":1}'));
+  // A reused key with a different body is different records; the same body (a true retry) is the same.
+  assert.notEqual(webhookDedupId("order-1", 0, Buffer.from('{"order":1}')), webhookDedupId("order-1", 0, Buffer.from('{"order":2}')));
+  assert.equal(webhookDedupId("order-1", 0, Buffer.from('{"order":1}')), webhookDedupId("order-1", 0, Buffer.from('{"order":1}')));
+  assert.notEqual(webhookDedupId("k", 0, Buffer.from("x")), webhookDedupId("k", 1, Buffer.from("x")));
   assert.equal(pollDedupId("V1", '{"a":1}'), h('V1\n{"a":1}'));
   assert.notEqual(pollDedupId("V1", '{"a":1}'), pollDedupId("V1", '{"a":2}'));
   assert.notEqual(pollDedupId("V1", "x"), pollDedupId("V2", "x"));
+  assert.equal(pollDedupId("V1", "x", { at: 5, index: 2 }), h("V1\n5\n2\nx"));
+  assert.notEqual(pollDedupId("V1", "x", { at: 5, index: 0 }), pollDedupId("V1", "x", { at: 6, index: 0 }));
+});
+
+test("ndjson: only empty lines and lines of spaces, tabs and CRs are skipped; anything else must be JSON", () => {
+  assert.deepEqual(texts(toRecords(B('{"a":1}\n \t\r\n\r\n'), "application/x-ndjson", "auto", 10)), ['{"a":1}']);
+  assert.equal(status(() => toRecords(Buffer.from('{"a":1}\n\xa0\n', "latin1"), "application/x-ndjson", "auto", 10)), 400);
+  assert.equal(status(() => toRecords(Buffer.from('{"a":1}\n\x0c\n', "latin1"), "application/x-ndjson", "auto", 10)), 400);
+});
+
+test("MAX_RECORDS_PER_REQUEST is enforced while splitting: the element after the limit is never parsed", () => {
+  // The broken tail lies after element max + 1: a limit applied after parsing everything would answer 400.
+  assert.equal(status(() => toRecords(B("[1,2,3,4,{broken"), "application/json", "auto", 3)), 413);
+  assert.equal(status(() => toRecords(B("[1,2,3,4,{broken"), "", "json-array", 3)), 413);
+  assert.equal(status(() => toRecords(B("1\n2\n3\n4\n{broken\n"), "application/x-ndjson", "auto", 3)), 413);
+  assert.equal(status(() => toRecords(B("[1,2,{broken"), "application/json", "auto", 3)), 400);
+});
+
+test("arrays are validated element by element: bad structure is 400, never a hang", () => {
+  for (const bad of ['["abc', "[1 2]", "[1,,2]", "[1,]", "[1]x", '[{"a":[}]', "[", "[tru]", '["a\\"]']) {
+    assert.equal(status(() => toRecords(B(bad), "application/json", "auto", 100)), 400, bad);
+  }
+  assert.deepEqual(texts(toRecords(B(' [ 1 , "a" ] \n'), "application/json", "auto", 100)), ["1", '"a"']);
 });
 
 test("memory: bounded, the id updated longest ago is forgotten first", () => {

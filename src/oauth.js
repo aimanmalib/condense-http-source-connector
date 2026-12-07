@@ -1,6 +1,6 @@
 // OAuth 2.0 client-credentials tokens for polling (copied from condense-http-sink-connector). A token is fetched on first
 // use, cached until shortly before it expires, and fetched again when the API answers 401 with that token (see poll.js).
-// The secret and the token are never logged.
+// The secret and the token are never logged; the token endpoint's own error text is logged escaped.
 
 export class TokenError extends Error {
   name = "TokenError";
@@ -50,7 +50,7 @@ export class TokenSource {
     }
     const body = await res.json().catch(() => ({}));
     if (!res.ok || typeof body.access_token !== "string") {
-      throw new TokenError(`token endpoint answered HTTP ${res.status}${typeof body.error === "string" ? ` (${body.error.slice(0, 60)})` : ""}`);
+      throw new TokenError(`token endpoint answered HTTP ${res.status}${typeof body.error === "string" ? ` (${JSON.stringify(body.error.slice(0, 60))})` : ""}`);
     }
     // fetch would refuse such a token and quote it in its error message, which would end up in the log.
     if (!/^[\x21-\x7e]+$/.test(body.access_token)) throw new TokenError("token endpoint answered an access token that is not a valid header value");

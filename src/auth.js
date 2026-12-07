@@ -1,6 +1,7 @@
-// Who may send records: a bearer token, the sink's HMAC signature, or both. Every check runs on every request (no early
-// return between them), so a wrong token and a wrong signature cost the same time; the caller answers the same 401 for
-// both. The reason is returned for the log; it never contains the token or the signature.
+// Who may send records: a bearer token, the sink's HMAC signature, or both. Everything that can be checked without the
+// body is checked before a byte of it is read (`beforeBody`): the token, and the signature header's presence, format and
+// age. Only the HMAC itself needs the body (`afterBody`). The caller answers the same 401 for every failure; the reason
+// is returned for the log and never contains the token or the signature.
 import { createHash, timingSafeEqual } from "node:crypto";
 import { verify } from "./sign.js";
 
@@ -22,22 +23,33 @@ export function checkToken(cfg, headers) {
   return ok ? null : "wrong bearer token";
 }
 
-export function checkSignature(cfg, headers, raw, key, now) {
+// The signature header before the body arrives: present, well formed, and `t` within SIGNATURE_MAX_AGE_S.
+export function checkSignatureHeader(cfg, headers, now) {
   const header = headers[cfg.signatureHeader];
-  const ok = verify(cfg.hmacSecret, raw, typeof header === "string" ? header : "", { key, toleranceS: cfg.signatureMaxAgeS, now });
-  if (ok) return null;
   if (typeof header !== "string" || !header) return "no signature";
-  const t = /(?:^|,)\s*t=([0-9]{1,12})\s*(?:,|$)/.exec(header);
-  if (t && Math.abs(Math.floor(now / 1000) - Number(t[1])) > cfg.signatureMaxAgeS) return "signature too old (or from the future)";
-  return "signature does not match";
+  // Parsed the way the sink's `verify` parses it: comma-separated name=value pairs.
+  const parts = {};
+  for (const p of header.split(",")) {
+    const i = p.indexOf("=");
+    if (i > 0) parts[p.slice(0, i).trim()] = p.slice(i + 1).trim();
+  }
+  if (!/^[0-9]{1,12}$/.test(parts.t || "") || !/^[0-9a-f]{64}$/.test(parts.v1 || "")) return "malformed signature header";
+  if (Math.abs(Math.floor(now / 1000) - Number(parts.t)) > cfg.signatureMaxAgeS) return "signature too old (or from the future)";
+  return null;
 }
 
-// null when the request may pass, else the reason. `raw` = the body bytes as received (before gunzip); `key` = the
+// null when the request may go on to send its body, else the reason.
+export function beforeBody(cfg, headers, now = Date.now()) {
+  if (cfg.token) {
+    const reason = checkToken(cfg, headers);
+    if (reason) return reason;
+  }
+  return cfg.hmacSecret ? checkSignatureHeader(cfg, headers, now) : null;
+}
+
+// After the body: the HMAC over the bytes as received (before gunzip), with `verify` from the sink. `key` = the
 // idempotency key the request carried ("" when none), bound into the signature by the sink.
-export function authenticate(cfg, headers, raw, key, now = Date.now()) {
-  const reasons = [];
-  if (cfg.token) reasons.push(checkToken(cfg, headers));
-  if (cfg.hmacSecret) reasons.push(checkSignature(cfg, headers, raw, key, now));
-  const failed = reasons.filter(Boolean);
-  return failed.length ? failed.join("; ") : null;
+export function afterBody(cfg, headers, raw, key, now = Date.now()) {
+  if (!cfg.hmacSecret) return null;
+  return verify(cfg.hmacSecret, raw, headers[cfg.signatureHeader], { key, toleranceS: cfg.signatureMaxAgeS, now }) ? null : "signature does not match";
 }

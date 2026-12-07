@@ -2,7 +2,9 @@
 //   docker run -d --name nats-e2e -p 4222:4222 nats:2 -js --user e2e --pass e2e-pass
 //   Kafka with a PLAINTEXT listener on 9092 and a SASL/PLAIN one on 9094 (user e2e): see CONTRIBUTING.md
 //   SINK_DIR=<checkout of condense-http-sink-connector with node_modules> node test/e2e.mjs
-// Step 2 and 6 stop and start the NATS container (NATS_CONTAINER, default nats-e2e). E2E_STEPS=1,2 runs some steps.
+// Steps 2, 6 and 12 stop and start the NATS container (NATS_CONTAINER, default nats-e2e), step 14 the Kafka one
+// (KAFKA_CONTAINER, default kafka-e2e); step 15 needs E2E_IPTABLES=1 and passwordless sudo iptables. Steps 9-15 are in
+// test/e2e-more.mjs. E2E_STEPS=1,2 runs some steps.
 // Every step prints one "N ok: ..." line with what it measured; any deviation exits non-zero.
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -13,7 +15,8 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kafka, logLevel } from "kafkajs";
 import { sign } from "../src/sign.js";
 import { webhookDedupId, pollDedupId } from "../src/dedup.js";
-import { connector, post, slowPost, until, sleep, docker, status, streamMessages, streamCount, topicMessages, kafkaHeader, median, freePort } from "./e2e-lib.mjs";
+import { connector, post, slowPost, headersOnly, until, sleep, docker, status, streamMessages, streamCount, topicMessages, kafkaHeader, freePort } from "./e2e-lib.mjs";
+import { moreSteps } from "./e2e-more.mjs";
 
 const natsUrl = process.env.NATS_URL || "nats://127.0.0.1:4222";
 const user = "e2e";
@@ -21,7 +24,7 @@ const pass = process.env.NATS_E2E_PASS || "e2e-pass";
 const container = process.env.NATS_CONTAINER || "nats-e2e";
 const brokers = process.env.KAFKA_BROKERS || "127.0.0.1:9092";
 const saslBrokers = process.env.KAFKA_SASL_BROKERS || "127.0.0.1:9094";
-const steps = (process.env.E2E_STEPS || "1,2,3,4,5,6,7,8").split(",").map(Number);
+const steps = (process.env.E2E_STEPS || "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15").split(",").map(Number);
 const run = Date.now();
 const TOKEN = ["e2e", "tok", String(run)].join("-"); // built at run time: not a secret, and not mistaken for one
 const SECRET = ["e2e", "hmac", String(run)].join("-");
@@ -33,12 +36,14 @@ const admin = kafka.admin();
 await admin.connect();
 const natsBase = { NATS_URL: natsUrl, NATS_AUTH_MECHANISM: "USERNAME_PASSWORD", NATS_USERNAME: user, NATS_PASSWORD: pass };
 
-async function stream(step, extraSubjects = []) {
+// Streams keep the server's default duplicate window; steps whose "once" depends on it print it and their duration.
+async function stream(step, extraSubjects = [], extra = {}) {
   const name = `E2E_${step}_${run}`;
   const subject = `e2e${run}.${step}`;
-  await jsm.streams.add({ name, subjects: [subject, ...extraSubjects.map((s) => `${subject}${s}`)], duplicate_window: 600 * 1e9 });
-  return { name, subject };
+  const info = await jsm.streams.add({ name, subjects: [subject, ...extraSubjects.map((s) => `${subject}${s}`)], ...extra });
+  return { name, subject, windowS: info.config.duplicate_window / 1e9, t0: Date.now() };
 }
+const within = (s) => `(duplicate window ${s.windowS} s; step took ${Math.round((Date.now() - s.t0) / 1000)} s)`;
 async function topic(step, partitions = 1) {
   const name = `e2e-${run}-${step}`;
   await admin.createTopics({ topics: [{ topic: name, numPartitions: partitions }], waitForLeaders: true });
@@ -86,8 +91,8 @@ if (steps.includes(1) || steps.includes(3)) {
     assert.deepEqual(mine.map((m) => Number(m.header("Http-Record-Index"))), r.expect.map((_, i) => i), `1: ${r.key} out of order or incomplete`);
     mine.forEach((m, i) => {
       assert.ok(m.data.equals(Buffer.from(r.expect[i])), `1: ${r.key}[${i}] bytes differ: ${m.data.toString().slice(0, 80)}`);
-      assert.equal(m.header("Nats-Msg-Id"), webhookDedupId(r.key, i));
-      assert.equal(m.header("Http-Dedup-Id"), webhookDedupId(r.key, i));
+      assert.equal(m.header("Nats-Msg-Id"), webhookDedupId(r.key, i, Buffer.from(r.expect[i])));
+      assert.equal(m.header("Http-Dedup-Id"), webhookDedupId(r.key, i, Buffer.from(r.expect[i])));
       assert.equal(m.header("Http-Source"), "webhook");
       assert.match(m.header("Http-Received-At"), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
       const vid = /"vehicleId":"(V\d)"/.exec(m.data.toString())?.[1];
@@ -119,7 +124,7 @@ if (steps.includes(2)) {
   assert.equal(new Set(ids).size, ids.length, `2: ${ids.length - new Set(ids).size} record(s) stored twice`);
   assert.equal(msgs.length, 200, `2: the stream holds ${msgs.length} records, not 200`);
   await c.stop();
-  console.log(`2 ok: NATS down → 10/10 requests answered 503 + Retry-After 5 (slowest ${worst} ms); reconnected in ${back} ms; the same 10 requests → 200; 200/200 records once each (the request stored before the outage was absorbed by Nats-Msg-Id)`);
+  console.log(`2 ok: NATS down → 10/10 requests answered 503 + Retry-After 5 (slowest ${worst} ms); reconnected in ${back} ms; the same 10 requests → 200; 200/200 records once each (the request stored before the outage was absorbed by Nats-Msg-Id) ${within(s)}`);
 }
 
 // 3. A retried request after a 200: nothing added on NATS; marked copies on Kafka.
@@ -134,17 +139,18 @@ if (steps.includes(3)) {
   const t = await topic(3);
   const k = connector({ KAFKA_BROKERS: brokers, OUTPUT_TOPIC: t, WEBHOOK_TOKEN: TOKEN });
   await k.ready();
-  const body = ndjson(Array.from({ length: 10 }, (_, i) => rec(3, i)));
+  const lines3 = Array.from({ length: 10 }, (_, i) => rec(3, i));
+  const body = ndjson(lines3);
   for (let i = 0; i < 2; i++) assert.equal((await post(`${k.url}/`, body, { ...auth, "content-type": "application/x-ndjson", "idempotency-key": "k3" })).status, 200);
   await k.stop();
   const got = await topicMessages(kafka, t, 20);
   assert.equal(got.length, 20, `3: Kafka holds ${got.length} records, not 2 x 10`);
   for (let i = 0; i < 10; i++) {
-    const copies = got.filter((m) => kafkaHeader(m, "Http-Dedup-Id") === webhookDedupId("k3", i));
+    const copies = got.filter((m) => kafkaHeader(m, "Http-Dedup-Id") === webhookDedupId("k3", i, Buffer.from(lines3[i])));
     assert.equal(copies.length, 2, `3: record ${i} does not have exactly two marked copies`);
     assert.ok(copies.every((m) => kafkaHeader(m, "Idempotency-Key") === "k3" && kafkaHeader(m, "Http-Record-Index") === String(i)));
   }
-  console.log(`3 ok: the same request sent again after a 200 → NATS still ${before} records (deduplicated); Kafka 20 records = 10 pairs sharing Http-Dedup-Id and Idempotency-Key`);
+  console.log(`3 ok: the same request sent again after a 200 → NATS still ${before} records (deduplicated ${within(s)}); Kafka 20 records = 10 pairs sharing Http-Dedup-Id and Idempotency-Key`);
 }
 
 // 4. Webhook → Kafka with KEY_FIELD; an unknown topic and bad credentials stop the start.
@@ -239,7 +245,7 @@ if (steps.includes(5)) {
   assert.deepEqual(missing, [], `5: ${missing.length} record(s) lost:\n${sinkLog.slice(-2000)}`);
   assert.equal(seqs.length, total, `5: ${seqs.length - total} record(s) doubled`);
   const keys = new Set(msgs.map((m) => m.header("Idempotency-Key")));
-  console.log(`5 ok: ${total}/${total} Kafka records in the stream once each via sink (HMAC + gzip) → source; the source was stopped 10 s with ${atStop} stored, the rest arrived ${took} ms after it was back; ${keys.size} sink requests`);
+  console.log(`5 ok: ${total}/${total} Kafka records in the stream once each via sink (HMAC + gzip) → source; the source was stopped 10 s with ${atStop} stored, the rest arrived ${took} ms after it was back; ${keys.size} sink requests ${within(s)}`);
 }
 
 // 6. Poll: only changed records, backoff on API failure, a broker outage loses nothing, a restart is absorbed.
@@ -298,41 +304,49 @@ if (steps.includes(6)) {
   assert.deepEqual(msgs.map((m) => m.data.toString()), ['{"id":"A","p":1}', '{"id":"B","p":1}', '{"id":"C","p":1}', '{"id":"B","p":2}', '{"id":"C","p":2}', '{"id":"A","p":2}']);
   assert.equal(msgs[5].header("Nats-Msg-Id"), pollDedupId("A", '{"id":"A","p":2}'));
   assert.equal(msgs[0].header("Http-Url"), `http://127.0.0.1:${apiPort}/cars`);
-  console.log(`6 ok: 6 records in the stream = the 6 distinct contents the API served over ${calls.length} polls (unchanged ones not repeated); API 503 → gaps ${gaps.map((g) => (g / 1000).toFixed(1)).join(", ")} s then back to 1 s; the change fetched while NATS was down stored once after it came back; restart republished 3, stream still 6`);
+  console.log(`6 ok: 6 records in the stream = the 6 distinct contents the API served over ${calls.length} polls (unchanged ones not repeated); API 503 → gaps ${gaps.map((g) => (g / 1000).toFixed(1)).join(", ")} s then back to 1 s; the change fetched while NATS was down stored once after it came back; restart republished 3, stream still 6 ${within(s)}`);
 }
 
-// 7. Authentication: no token, wrong token, stale signature → 401, same body, nothing published.
+// 7. Authentication: no token, wrong token, stale signature, wrong signature → 401, same body, nothing published; what
+// can be judged from the headers is refused before the body is sent.
 if (steps.includes(7)) {
   const s = await stream(7);
   const c = connector({ ...natsBase, STREAM_NAME: s.name, NATS_SUBJECT: s.subject, WEBHOOK_TOKEN: TOKEN, HMAC_SECRET: SECRET });
   await c.ready();
   const body = rec(7, 1);
   const now = Date.now();
+  const wrongSig = sign(`${SECRET}x`, body, "", now);
   const cases = {
     "no token": { "x-signature": sign(SECRET, body, "", now) },
     "wrong token": { authorization: `Bearer ${TOKEN}x`, "x-signature": sign(SECRET, body, "", now) },
     "stale signature": { ...auth, "x-signature": sign(SECRET, body, "", now - 600000) },
+    "wrong signature": { ...auth, "x-signature": wrongSig },
   };
-  const timing = {};
   const bodies = new Set();
   for (const [name, h] of Object.entries(cases)) {
-    const ms = [];
     for (let i = 0; i < 20; i++) {
       const a = await post(`${c.url}/`, body, { "content-type": "application/json", ...h });
       assert.equal(a.status, 401, `7: ${name} answered ${a.status}`);
       bodies.add(a.body);
-      ms.push(a.ms);
     }
-    timing[name] = median(ms).toFixed(2);
   }
   assert.equal(bodies.size, 1, "7: the 401 bodies differ");
+  const early = [];
+  for (const name of ["no token", "wrong token", "stale signature"]) {
+    const { answer, socket } = await headersOnly(c.url, { "content-type": "application/json", ...cases[name] });
+    socket.destroy();
+    assert.equal(answer, "HTTP/1.1 401 Unauthorized", `7: ${name} was not refused before its body`);
+    early.push(name);
+  }
   assert.equal(await streamCount(jsm, s.name), 0, "7: a refused request was published");
   const ok = await post(`${c.url}/`, body, { "content-type": "application/json", ...auth, "x-signature": sign(SECRET, body, "", Date.now()) });
   assert.equal(ok.status, 200, "7: the control request with token and signature was refused");
   assert.equal(await streamCount(jsm, s.name), 1);
   await c.stop();
-  assert.ok(!c.log().includes(TOKEN) && !c.log().includes(sign(SECRET, body, "", now).split("v1=")[1]), "7: a token or signature reached the log");
-  console.log(`7 ok: 60/60 refused with the same 401 body, 0 records published; median ms ${Object.entries(timing).map(([k, v]) => `${k} ${v}`).join(", ")}; the control request with both → 200`);
+  assert.ok(!c.log().includes(TOKEN) && !c.log().includes(wrongSig.split("v1=")[1]), "7: a token or signature reached the log");
+  const lines401 = c.log().split("\n").filter((l) => l.includes("] 401 for ")).length;
+  assert.ok(lines401 >= 1 && lines401 < 20, `7: ${lines401} log lines for 83 refused requests (limit: one per second)`);
+  console.log(`7 ok: 80/80 refused with the same 401 body (no token, wrong token, stale signature, wrong signature), 0 records published; ${early.join(", ")} refused before the body was sent; ${lines401} log line(s) for the 83 refusals; the control request with both → 200`);
 }
 
 // 8. SIGTERM during traffic: in-flight requests are answered, later ones get 503, exit code 0.
@@ -366,6 +380,8 @@ if (steps.includes(8)) {
   const busyAfter = busyAnswers.filter((a) => a.at >= t0).length;
   console.log(`8 ok: SIGTERM with 3 slow-body requests in flight and ${busyAfter} of 8 large requests unanswered → the 3 answered 200 after it, large ones ${busyOk}x 200 / ${8 - busyOk}x 503, stored = exactly the records of the 200s (${stored}); 5 later requests → 503, /readyz 503, exit code 0 ${exitMs} ms after SIGTERM`);
 }
+
+await moreSteps({ steps, run, jsm, kafka, natsBase, brokers, natsContainer: container, TOKEN, SECRET, auth, stream, topic, within, rec, ndjson, natsDown });
 
 await admin.disconnect();
 await nc.close();

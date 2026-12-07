@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { publisher, record, SendError, PublishError } from "../src/publish.js";
-import { covers, wantedSubjects, subjectOf, connectOptions, publishRecords } from "../src/publish-nats.js";
-import { kafkaMessage, permanentKafkaError } from "../src/publish-kafka.js";
+import { covers, wantedSubjects, subjectOf, connectOptions, publishRecords, natsSender } from "../src/publish-nats.js";
+import { kafkaMessage, permanentKafkaError, sendQueue } from "../src/publish-kafka.js";
 import { Metrics } from "../src/metrics.js";
 import { loadConfig } from "../src/config.js";
 
@@ -135,4 +135,115 @@ test("Kafka: message shape, repeated header names, permanent errors", () => {
   assert.ok(permanentKafkaError({ type: "TOPIC_AUTHORIZATION_FAILED" }));
   assert.ok(permanentKafkaError({ name: "KafkaJSSASLAuthenticationError" }));
   assert.ok(!permanentKafkaError({ type: "UNKNOWN_TOPIC_OR_PARTITION" }));
+});
+
+test("NATS: while the connection is down a send is refused at once; nothing reaches the client", async () => {
+  const js = fakeJs();
+  let up = false;
+  const send = natsSender(js, fakeHeaders, { subject: "in", stream: "S" }, () => up);
+  await assert.rejects(send([record(Buffer.from("a"))]), (err) => err instanceof SendError && err.stored === 0 && /down/.test(err.message));
+  assert.equal(js.calls.length, 0, "a publish was handed to the client while the connection was down");
+  up = true;
+  assert.deepEqual(await send([record(Buffer.from("a"))]), { duplicates: 1 });
+});
+
+test("NATS: a stream that already has a record (duplicate PubAck) counts as stored, and the duplicates are counted", async () => {
+  const seen = new Set();
+  const js = { publish: async (s, d, o) => ({ stream: "S", seq: 1, duplicate: seen.has(o.msgID) || !seen.add(o.msgID) }) };
+  const recs2 = [record(Buffer.from("a"), { dedupId: "x-0" }), record(Buffer.from("b"), { dedupId: "x-1" })];
+  assert.deepEqual(await publishRecords(js, fakeHeaders, recs2, { subject: "in", stream: "S" }), { duplicates: 0 });
+  assert.deepEqual(await publishRecords(js, fakeHeaders, recs2, { subject: "in", stream: "S" }), { duplicates: 2 });
+});
+
+test("NATS: the stream's max_msg_size refusal (JetStream error 10054) is too large, not a failure to retry", async () => {
+  const js = { publish: async () => { throw Object.assign(new Error("message size exceeds maximum allowed"), { code: 10054 }); } };
+  await assert.rejects(publishRecords(js, fakeHeaders, [record(Buffer.from("x"))], { subject: "in", stream: "S" }), (err) => err.tooLarge === true);
+});
+
+// A fake Kafka producer: each send waits until released (or fails), and the order of sends is recorded.
+function fakeProducer() {
+  const sent = [];
+  const pending = [];
+  return {
+    sent,
+    pending,
+    produce: (records) =>
+      new Promise((resolve, reject) => {
+        sent.push(records.map((r) => r.value.toString()).join());
+        pending.push({ resolve, reject });
+      }),
+  };
+}
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+test("Kafka queue: one send at a time, in order; the timeout starts when a send starts, not when it is queued", async () => {
+  const p = fakeProducer();
+  const send = sendQueue(p.produce, 100);
+  const a = send([record(Buffer.from("a"))]);
+  const b = send([record(Buffer.from("b"))]);
+  await tick(60);
+  assert.deepEqual(p.sent, ["a"], "b started before a settled");
+  p.pending[0].resolve();
+  assert.deepEqual(await a, { duplicates: 0 });
+  await tick(60); // b has waited 120 ms in all, 60 ms since its send started: within its timeout
+  assert.deepEqual(p.sent, ["a", "b"]);
+  p.pending[1].resolve();
+  assert.deepEqual(await b, { duplicates: 0 });
+});
+
+test("Kafka queue: a send that hangs answers its caller at the timeout; the next send waits until it settled", async () => {
+  const p = fakeProducer();
+  const send = sendQueue(p.produce, 50);
+  const a = send([record(Buffer.from("a"))]);
+  await assert.rejects(a, (err) => err instanceof SendError && /no answer within PUBLISH_TIMEOUT_MS/.test(err.message));
+  const b = send([record(Buffer.from("b"))]);
+  await tick(20);
+  assert.deepEqual(p.sent, ["a"], "b overtook a send that was still running");
+  p.pending[0].resolve(); // a's late answer
+  await tick(5);
+  assert.deepEqual(p.sent, ["a", "b"]);
+  p.pending[1].resolve();
+  await b;
+});
+
+test("Kafka queue: a queued send whose caller was already answered is skipped, never sent late", async () => {
+  const p = fakeProducer();
+  const send = sendQueue(p.produce, 50);
+  const a = send([record(Buffer.from("a"))]);
+  const stop = new AbortController();
+  const b = send([record(Buffer.from("b"))], stop.signal); // answered by shutdown while queued
+  const c = send([record(Buffer.from("c"))]); // answered by its queue wait (50 ms) while a hangs
+  stop.abort();
+  await assert.rejects(b, /stopping before the send started/);
+  await assert.rejects(c, /waited PUBLISH_TIMEOUT_MS/);
+  await assert.rejects(a, /no answer/);
+  p.pending[0].resolve();
+  await tick(20);
+  assert.deepEqual(p.sent, ["a"], "a send whose caller had its answer went out later");
+  const d = send([record(Buffer.from("d"))]);
+  await tick(5);
+  p.pending[1].resolve();
+  await d;
+  assert.deepEqual(p.sent, ["a", "d"]);
+});
+
+test("Kafka queue: broker errors become SendError; a too-large record is marked", async () => {
+  const send = sendQueue(async () => { throw Object.assign(new Error("too big"), { type: "MESSAGE_TOO_LARGE" }); }, 100);
+  await assert.rejects(send([record(Buffer.from("a"))]), (err) => err instanceof SendError && err.tooLarge === true);
+  const send2 = sendQueue(async () => { throw new Error("Connection error"); }, 100);
+  await assert.rejects(send2([record(Buffer.from("a"))]), (err) => err instanceof SendError && err.tooLarge === false);
+});
+
+test("Kafka queue: a send that fails or times out reports it (for /readyz); one too large or never started does not", async () => {
+  let fails = 0;
+  const onFail = () => fails++;
+  await assert.rejects(sendQueue(async () => { throw new Error("Connection error"); }, 100, onFail)([record(Buffer.from("a"))]));
+  assert.equal(fails, 1);
+  await assert.rejects(sendQueue(() => new Promise(() => {}), 20, onFail)([record(Buffer.from("a"))]));
+  assert.equal(fails, 2);
+  await assert.rejects(sendQueue(async () => { throw Object.assign(new Error("x"), { type: "MESSAGE_TOO_LARGE" }); }, 100, onFail)([record(Buffer.from("a"))]));
+  const stop = new AbortController();
+  stop.abort();
+  await assert.rejects(sendQueue(async () => {}, 100, onFail)([record(Buffer.from("a"))], stop.signal));
+  assert.equal(fails, 2);
 });

@@ -9,7 +9,7 @@ import { pollDedupId } from "../src/dedup.js";
 const base = { NATS_URL: "nats://x:4222", STREAM_NAME: "S", NATS_SUBJECT: "in", MODE: "poll", POLL_URL: "https://api.example.com/v1/cars?key=k1", POLL_INTERVAL: "10s", POLL_MAX_BACKOFF: "60s" };
 
 // A poller with a scripted API: each call takes the next answer from `answers` (or repeats the last one).
-function setup(env = {}, { answers = [], publish } = {}) {
+function setup(env = {}, { answers = [], publish, now = () => 1_800_000_000_000 } = {}) {
   const cfg = loadConfig({ ...base, ...env }, "0.1.0");
   const requests = [];
   const published = [];
@@ -27,7 +27,7 @@ function setup(env = {}, { answers = [], publish } = {}) {
     published.push(...records);
     assert.equal(mode, "poll");
   };
-  const poller = new Poller({ cfg: cfg.poll, keyField: cfg.keyField, publish: pub, log: (m) => logs.push(m), metrics, fetch, now: () => 1_800_000_000_000 });
+  const poller = new Poller({ cfg: cfg.poll, keyField: cfg.keyField, publish: pub, log: (m) => logs.push(m), metrics, fetch, now });
   return { poller, requests, published, logs, metrics, cfg };
 }
 const values = (records) => records.map((r) => r.value.toString());
@@ -75,11 +75,63 @@ test("POLL_EMIT=all and no ID_FIELD: every record of every poll; no dedup id wit
   assert.ok(!none.published[0].headers.some(([n]) => n === "Http-Record-Id" || n === "Http-Dedup-Id"));
 });
 
-test("a record without the id is always published; the same record twice in one response once", async () => {
-  const s = setup({ ID_FIELD: "id" }, { answers: [{ body: '[{"x":1},{"id":7,"v":1},{"id":7,"v":1}]' }] });
+test("a record without the id is always published; an id twice in one response: its last occurrence, once", async () => {
+  const s = setup({ ID_FIELD: "id" }, { answers: [{ body: '[{"x":1},{"id":7,"ev":"enter"},{"id":7,"ev":"leave"}]' }] });
   await s.poller.tick();
   await s.poller.tick();
-  assert.deepEqual(values(s.published), ['{"x":1}', '{"id":7,"v":1}', '{"x":1}']);
+  await s.poller.tick();
+  assert.deepEqual(values(s.published), ['{"x":1}', '{"id":7,"ev":"leave"}', '{"x":1}', '{"x":1}']);
+  assert.equal(s.poller.memory.get(7), undefined);
+  assert.equal(s.poller.memory.get("7"), pollDedupId("7", '{"id":7,"ev":"leave"}'));
+});
+
+test("POLL_EMIT=all with ID_FIELD: every poll stored (dedup id per poll), repeats in one response kept", async () => {
+  let t = 1_800_000_000_000;
+  const s = setup({ ID_FIELD: "id", POLL_EMIT: "all" }, { answers: [{ body: '[{"id":1},{"id":1}]' }], now: () => (t += 30000) });
+  await s.poller.tick();
+  await s.poller.tick();
+  assert.equal(s.published.length, 4);
+  assert.equal(new Set(s.published.map((r) => r.dedupId)).size, 4, "two records got the same dedup id: the stream would drop one");
+});
+
+test("POLL_EMIT=all: a held batch keeps its dedup ids, so its retries collapse on NATS", async () => {
+  let t = 1_800_000_000_000;
+  let down = true;
+  const tries = [];
+  const s = setup({ ID_FIELD: "id", POLL_EMIT: "all" }, {
+    answers: [{ body: '[{"id":1}]' }],
+    now: () => (t += 30000),
+    publish: async (records) => {
+      tries.push(records.map((r) => r.dedupId).join());
+      if (down) throw new PublishError("down");
+    },
+  });
+  await s.poller.tick();
+  await s.poller.tick();
+  down = false;
+  await s.poller.tick();
+  assert.equal(tries[0], tries[1]);
+  assert.equal(tries[1], tries[2]);
+});
+
+test("a record too large for the broker is dropped with a log line and a metric; the rest is published; polling goes on", async () => {
+  let calls = 0;
+  const s = setup({ ID_FIELD: "id" }, {
+    answers: [{ body: '[{"id":1},{"id":2,"big":"xxxxxxxx"},{"id":3}]' }, { body: '[{"id":4}]' }],
+    publish: async (records) => {
+      calls++;
+      if (records.some((r) => r.value.toString().includes("big"))) throw Object.assign(new PublishError("max_payload"), { tooLarge: true });
+    },
+  });
+  assert.equal((await s.poller.tick()).outcome, "ok");
+  assert.deepEqual(values(s.published), ['{"id":1}', '{"id":3}']);
+  assert.match(s.metrics.render(), /records_dropped_total\{reason="too_large"\} 1/);
+  assert.ok(s.logs.some((l) => /dropped a polled record larger than the broker accepts \(id "2"\)/.test(l)));
+  assert.equal(s.poller.held(), 0);
+  await s.poller.tick();
+  assert.deepEqual(values(s.published), ['{"id":1}', '{"id":3}', '{"id":4}'], "polling stopped after the drop");
+  assert.equal(s.poller.memory.get("2"), undefined, "a dropped record was remembered as published");
+  assert.ok(calls >= 4);
 });
 
 test("memory is bounded by POLL_REMEMBER: a forgotten id is published again", async () => {

@@ -14,6 +14,7 @@ export class Metrics {
     this.publishedByMode = new Map(); // mode -> records
     this.requests = new Map(); // webhook answer status -> count
     this.polls = new Map(); // ok | not_modified | failed -> count
+    this.droppedByReason = new Map(); // reason -> records
     this.publishFailures = 0;
     this.lastPublish = 0;
   }
@@ -21,6 +22,10 @@ export class Metrics {
   published(mode, n) {
     this.publishedByMode.set(mode, (this.publishedByMode.get(mode) || 0) + n);
     this.lastPublish = this.now() / 1000;
+  }
+
+  dropped(reason) {
+    this.droppedByReason.set(reason, (this.droppedByReason.get(reason) || 0) + 1);
   }
 
   publishFailed() {
@@ -45,6 +50,7 @@ export class Metrics {
     out.push(`# HELP ${P}_info Connector version.`, `# TYPE ${P}_info gauge`, `${P}_info{version="${label(this.version)}"} 1`);
     gauge("up", "1 while the broker connection is up.", this.up ? 1 : 0);
     counter("records_published_total", "Records the broker confirmed as stored (NATS duplicates included).", this.publishedByMode, "mode");
+    counter("records_dropped_total", "Polled records dropped because the broker will never take them.", this.droppedByReason, "reason");
     counter("requests_total", "Webhook answers by HTTP status.", this.requests, "status");
     counter("polls_total", "Polls by outcome.", this.polls, "outcome");
     out.push(`# HELP ${P}_publish_failures_total Requests or polls whose records could not all be stored after every retry.`, `# TYPE ${P}_publish_failures_total counter`, `${P}_publish_failures_total ${this.publishFailures}`);

@@ -17,13 +17,13 @@ const skipWs = (s, i) => {
   return i;
 };
 
-// End (exclusive) of the JSON value that starts at s[i]. Only called on text that JSON.parse accepted, so the scan
-// needs to know strings and nesting, nothing more.
+// End (exclusive) of the JSON value that starts at s[i]. The scan knows strings and nesting, nothing more: callers
+// either scan text that JSON.parse accepted, or JSON.parse the slice it returns. It never runs past the end of `s`.
 function skipValue(s, i) {
   const c = s[i];
   if (c === '"') {
-    for (i++; s[i] !== '"'; i++) if (s[i] === "\\") i++;
-    return i + 1;
+    for (i++; i < s.length && s[i] !== '"'; i++) if (s[i] === "\\") i++;
+    return Math.min(i + 1, s.length);
   }
   if (c === "{" || c === "[") {
     let depth = 0;
@@ -37,20 +37,6 @@ function skipValue(s, i) {
   }
   while (i < s.length && !WS.has(s[i]) && s[i] !== "," && s[i] !== "]" && s[i] !== "}") i++;
   return i;
-}
-
-// [start, end] of each element of the array that starts at s[i].
-function elements(s, i) {
-  const out = [];
-  i = skipWs(s, i + 1);
-  if (s[i] === "]") return out;
-  for (;;) {
-    const end = skipValue(s, i);
-    out.push([i, end]);
-    i = skipWs(s, end);
-    if (s[i] === "]") return out;
-    i = skipWs(s, i + 1); // the comma
-  }
 }
 
 // [start, end] of the value at `path` (a list of object keys) in valid JSON text `s`, or null. A key that appears twice
@@ -85,12 +71,32 @@ const parses = (text) => {
   }
 };
 
-// Text of a JSON array's elements, or null when `text` is valid JSON but not an array. Throws on invalid JSON.
-export function arrayElements(text) {
-  JSON.parse(text);
-  const i = skipWs(text, 0);
-  if (text[i] !== "[") return null;
-  return elements(text, i).map(([a, b]) => text.slice(a, b));
+// Text of a JSON array's elements, or null when `text` is valid JSON but not an array. Throws SyntaxError on invalid
+// JSON, and BodyError 413 as soon as it meets element max + 1: the elements are validated and sliced one at a time, so
+// a body of a million tiny elements is refused without parsing the rest of it.
+export function arrayElements(text, max = Infinity) {
+  let i = skipWs(text, 0);
+  if (text[i] !== "[") {
+    JSON.parse(text);
+    return null;
+  }
+  const out = [];
+  i = skipWs(text, i + 1);
+  while (text[i] !== "]") {
+    if (out.length === max) throw new BodyError(413, `more than MAX_RECORDS_PER_REQUEST (${max}) records`);
+    const end = skipValue(text, i);
+    if (end === i) throw new SyntaxError(`unexpected "${text[i] ?? "end"}" at ${i}`);
+    const part = text.slice(i, end);
+    JSON.parse(part); // the scan only found where the element ends; this checks it is JSON
+    out.push(part);
+    i = skipWs(text, end);
+    if (text[i] === ",") {
+      i = skipWs(text, i + 1);
+      if (text[i] === "]") throw new SyntaxError(`trailing comma at ${i}`);
+    } else if (text[i] !== "]") throw new SyntaxError(`expected "," or "]" at ${i}`);
+  }
+  if (skipWs(text, i + 1) !== text.length) throw new SyntaxError("text after the array");
+  return out;
 }
 
 const NDJSON_TYPES = ["application/x-ndjson", "application/jsonl", "application/x-jsonlines", "application/jsonlines"];
@@ -101,29 +107,32 @@ function utf8(body) {
   return body.toString("utf8");
 }
 
-function ndjson(body) {
+// Only an empty line, or one of spaces, tabs and carriage returns, is skipped; any other line must be JSON.
+const blank = (line) => line.every((b) => b === 0x20 || b === 0x09 || b === 0x0d);
+
+function ndjson(body, max) {
   const out = [];
   let start = 0;
   // Split on the bytes: a line is a byte range of the body, so nothing is re-encoded.
   while (start <= body.length) {
     let end = body.indexOf(0x0a, start);
     if (end === -1) end = body.length;
-    let lineEnd = end;
-    if (lineEnd > start && body[lineEnd - 1] === 0x0d) lineEnd--;
-    const line = body.subarray(start, lineEnd);
-    if (line.toString("latin1").trim()) {
-      if (!parses(utf8(line))) throw new BodyError(400, `line ${out.length + 1} of the ndjson body is not JSON`);
-      out.push(line);
+    const line = body.subarray(start, end);
+    if (!blank(line)) {
+      if (out.length === max) throw new BodyError(413, `more than MAX_RECORDS_PER_REQUEST (${max}) records`);
+      const record = line[line.length - 1] === 0x0d ? line.subarray(0, -1) : line;
+      if (!parses(utf8(record))) throw new BodyError(400, `line ${out.length + 1} of the ndjson body is not JSON`);
+      out.push(record);
     }
     start = end + 1;
   }
   return out;
 }
 
-function jsonArray(body) {
+function jsonArray(body, max) {
   let parts;
   try {
-    parts = arrayElements(utf8(body));
+    parts = arrayElements(utf8(body), max);
   } catch (err) {
     if (err instanceof BodyError) throw err;
     throw new BodyError(400, "body is not valid JSON");
@@ -137,20 +146,20 @@ export function toRecords(body, contentType, format, maxRecords) {
   if (!body.length) throw new BodyError(400, "empty body");
   const type = mediaType(contentType);
   let records;
-  if (format === "ndjson" || (format === "auto" && NDJSON_TYPES.includes(type))) records = ndjson(body);
-  else if (format === "json-array") records = jsonArray(body);
+  if (format === "ndjson" || (format === "auto" && NDJSON_TYPES.includes(type))) records = ndjson(body, maxRecords);
+  else if (format === "json-array") records = jsonArray(body, maxRecords);
   else if (format === "auto" && type === "application/json") {
     const text = utf8(body);
     let parts;
     try {
-      parts = arrayElements(text);
-    } catch {
+      parts = arrayElements(text, maxRecords);
+    } catch (err) {
+      if (err instanceof BodyError) throw err;
       throw new BodyError(400, "body is not valid JSON");
     }
     records = parts ? parts.map((p) => Buffer.from(p, "utf8")) : [body];
   } else records = [body];
   if (!records.length) throw new BodyError(400, "no records in the body");
-  if (records.length > maxRecords) throw new BodyError(413, `${records.length} records, more than MAX_RECORDS_PER_REQUEST (${maxRecords})`);
   return records;
 }
 

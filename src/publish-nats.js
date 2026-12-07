@@ -82,12 +82,21 @@ export async function publishRecords(js, headers, records, nats) {
     duplicates += results.filter((r) => r.status === "fulfilled" && r.value.duplicate).length;
     if (bad !== -1) {
       const err = results[bad].reason;
-      const tooLarge = /max_payload/i.test(err?.message || "");
+      // Larger than the server's max_payload (refused by the client), or than the stream's max_msg_size (JetStream API
+      // error 10054, "message size exceeds maximum allowed", measured against nats:2 in the sandbox).
+      const tooLarge = /max_payload/i.test(err?.message || "") || err?.code === 10054 || /message size exceeds/i.test(err?.message || "");
       throw Object.assign(new SendError(`NATS: ${err?.message || err}`, i + bad), { tooLarge });
     }
   }
   return { duplicates };
 }
+
+// The driver's send: while the connection is down the client would buffer a publish and send it after a reconnect,
+// possibly long after the request was answered 503; refusing at once avoids adding to that.
+export const natsSender = (js, headers, nats, isUp) => async (records) => {
+  if (!isUp()) throw new SendError("NATS connection is down", 0);
+  return publishRecords(js, headers, records, nats);
+};
 
 // Errors that waiting will not fix: they need a person (credentials, permissions).
 const permanent = (err) => /authorization|authentication|permission|invalid (jwt|nkey|credentials)|user authentication/i.test(`${err?.name} ${err?.message}`);
@@ -100,7 +109,7 @@ export async function natsDriver({ cfg, log, metrics, signal }) {
   const ready = { startupTimeoutMs: cfg.startupTimeoutMs, signal, log, hint: "fix NATS_AUTH_MECHANISM, its credentials or the user's permissions", isPermanent: permanent };
 
   const options = connectOptions(nats, { credsAuthenticator, jwtAuthenticator, nkeyAuthenticator, tokenAuthenticator, usernamePasswordAuthenticator });
-  const nc = await untilReady(`NATS at ${nats.safeServers.join(", ")}`, () => connect(options), ready);
+  const nc = await untilReady(`NATS at ${nats.servers.join(", ")}`, () => connect(options), ready);
   const jsm = await untilReady("JetStream", () => jetstreamManager(nc), ready);
   const stream = await untilReady(`stream ${nats.stream}`, () => jsm.streams.info(nats.stream), ready);
   const subjects = stream.config.subjects || [];
@@ -112,7 +121,7 @@ export async function natsDriver({ cfg, log, metrics, signal }) {
   const js = jetstream(nc, { timeout: publish.timeoutMs });
   let up = true;
   metrics.up = true;
-  log(`publishing to ${nats.subject}${cfg.keyField ? ".<key>" : ""} on stream ${nats.stream} at ${nats.safeServers.join(", ")} (duplicate window ${Number(stream.config.duplicate_window) / 1e9} s)`);
+  log(`publishing to ${nats.subject}${cfg.keyField ? ".<key>" : ""} on stream ${nats.stream} at ${nats.servers.join(", ")} (duplicate window ${Number(stream.config.duplicate_window) / 1e9} s)`);
 
   (async () => {
     for await (const s of nc.status()) {
@@ -127,17 +136,19 @@ export async function natsDriver({ cfg, log, metrics, signal }) {
   })().catch(() => undefined);
   nc.closed().then(() => (up = metrics.up = false));
 
-  async function send(records) {
-    // While the connection is down the client would buffer the publish and send it after a reconnect, possibly after
-    // the request was answered 503. Refusing at once keeps the answer and the outcome in step.
-    if (!up) throw new SendError("NATS connection is down", 0);
-    return publishRecords(js, headers, records, nats);
-  }
+  const send = natsSender(js, headers, nats, () => up);
 
   return {
     send,
     isUp: () => up,
-    // Flush what is on its way and close the connection.
-    close: () => nc.drain().catch(() => undefined),
+    // Flush what is on its way and close the connection; a drain that does not finish within `ms` (the server is gone)
+    // gives way to a plain close, so shutdown never hangs on a broker that is down.
+    async close(ms) {
+      let timer;
+      const late = new Promise((resolve) => (timer = setTimeout(resolve, ms)));
+      await Promise.race([nc.drain().catch(() => undefined), late]);
+      clearTimeout(timer);
+      if (!nc.isClosed()) await nc.close().catch(() => undefined);
+    },
   };
 }
