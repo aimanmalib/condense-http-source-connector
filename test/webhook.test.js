@@ -1,52 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import net from "node:net";
 import { gzipSync } from "node:zlib";
-import { loadConfig } from "../src/config.js";
-import { webhookHandler, createWebhookServer } from "../src/webhook.js";
 import { PublishError } from "../src/publish.js";
-import { Metrics } from "../src/metrics.js";
 import { sign } from "../src/sign.js";
 import { webhookDedupId } from "../src/dedup.js";
-
-// Test secrets are built at run time so a secret scanner does not take them for real ones.
-const TOKEN = ["tok", "en", "-for", "-tests"].join("");
-const SECRET = ["hm", "ac", "-for", "-tests"].join("");
-const base = { NATS_URL: "nats://x:4222", STREAM_NAME: "S", NATS_SUBJECT: "in" };
-const NOW = 1_800_000_000_000;
-
-// A webhook on a random port with a fake publisher. `publish` decides what the broker does with each call.
-// `now` defaults to a fixed time; tests about the log pass a clock that moves.
-async function start(env = {}, { publish, ready = () => true, keyField, now = () => NOW } = {}) {
-  const cfg = loadConfig({ ...base, WEBHOOK_TOKEN: TOKEN, ...env });
-  const calls = [];
-  const logs = [];
-  const metrics = new Metrics("t");
-  const fake = async (records, mode, signal) => {
-    calls.push({ records, mode });
-    if (publish) return publish(records, signal);
-  };
-  const handler = webhookHandler({ cfg: cfg.webhook, keyField: keyField ?? cfg.keyField, publish: fake, metrics, log: (m) => logs.push(m), isReady: ready, now });
-  const server = createWebhookServer(handler, cfg.webhook.requestTimeoutMs, cfg.webhook.maxConnections);
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const port = server.address().port;
-  const send = (body, headers = {}, { method = "POST", path = cfg.webhook.path } = {}) =>
-    new Promise((resolve, reject) => {
-      const req = http.request({ host: "127.0.0.1", port, path, method, headers: { authorization: `Bearer ${TOKEN}`, ...headers } }, (res) => {
-        const parts = [];
-        res.on("data", (c) => parts.push(c));
-        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts).toString() }));
-      });
-      req.on("error", reject);
-      if (body !== undefined) req.end(body);
-      else req.end();
-    });
-  const close = () => new Promise((r) => (server.closeAllConnections(), server.close(r)));
-  return { cfg, calls, logs, metrics, handler, server, port, send, close };
-}
-
-const json = { "content-type": "application/json" };
+import { TOKEN, SECRET, NOW, json, start, moving } from "./webhook-lib.mjs";
 
 test("200 {accepted:n} only after the publish resolved; the records are the array elements", async (t) => {
   let release;
@@ -76,9 +35,11 @@ test("publish failure or timeout: 503 with Retry-After 5, nothing promised", asy
 });
 
 test("a record larger than the broker accepts: 422, not 413 or 503 (a sender retries those for ever)", async (t) => {
-  const w = await start({}, { publish: async () => { throw Object.assign(new PublishError("max_payload"), { tooLarge: true }); } });
+  const w = await start({}, { publish: async () => { throw new PublishError("max_payload", { tooLarge: true, rejected: [1] }); } });
   t.after(w.close);
-  assert.equal((await w.send('{"a":1}', json)).status, 422);
+  const r = await w.send("[1,2,3]", json);
+  assert.equal(r.status, 422);
+  assert.deepEqual(JSON.parse(r.body), { error: "record 1 (counted from 0) is larger than the broker accepts", records: [1] });
 });
 
 test("an unexpected error is a plain 500 without a stack trace", async (t) => {
@@ -88,12 +49,6 @@ test("an unexpected error is a plain 500 without a stack trace", async (t) => {
   assert.equal(r.status, 500);
   assert.equal(r.body, '{"error":"internal error"}');
 });
-
-// A clock that moves 1.5 s per reading, so every refused request gets its own log line.
-const moving = () => {
-  let n = 0;
-  return () => NOW + 1500 * n++;
-};
 
 test("bearer token: missing or wrong is 401 with the same body; nothing published; the token never logged", async (t) => {
   const w = await start({}, { now: moving() });
@@ -136,81 +91,6 @@ test("HMAC signature: valid passes; wrong, missing, old, other key and other bod
   assert.ok(w.logs.some((l) => /no signature/.test(l)));
   const sig = sign("other", body, "k1", NOW);
   assert.ok(!w.logs.join("\n").includes(sig.split("v1=")[1]), "a signature reached the log");
-});
-
-// Headers sent, body never finished: resolves with the status line if the server answers anyway, within `ms`.
-function headersOnly(port, headers, ms = 1500) {
-  return new Promise((resolve) => {
-    const s = net.connect(port, "127.0.0.1");
-    let got = "";
-    s.on("data", (d) => (got += d));
-    s.on("error", () => {});
-    s.on("close", () => resolve({ answer: got.split("\r\n")[0], socket: s }));
-    setTimeout(() => resolve({ answer: got.split("\r\n")[0], socket: s }), ms);
-    const lines = Object.entries({ host: "x", "content-length": "1000", ...headers }).map(([k, v]) => `${k}: ${v}`);
-    s.write(`POST / HTTP/1.1\r\n${lines.join("\r\n")}\r\n\r\n{`);
-  });
-}
-
-test("authentication from the headers is checked before the body is read", async (t) => {
-  const w = await start({ HMAC_SECRET: SECRET }, { now: () => Date.now() });
-  t.after(w.close);
-  const good = sign(SECRET, "x", "", Date.now());
-  const forged = `t=${Math.floor(Date.now() / 1000)},v1=${"0".repeat(64)}`;
-  const cases = {
-    "no token": { "x-signature": good },
-    "wrong token": { authorization: `Bearer ${TOKEN}x`, "x-signature": good },
-    "no signature": { authorization: `Bearer ${TOKEN}` },
-    "malformed signature": { authorization: `Bearer ${TOKEN}`, "x-signature": "t=1,v1=zz" },
-    "stale signature": { authorization: `Bearer ${TOKEN}`, "x-signature": sign(SECRET, "x", "", Date.now() - 600000) },
-  };
-  for (const [name, h] of Object.entries(cases)) {
-    const { answer, socket } = await headersOnly(w.port, h);
-    socket.destroy();
-    assert.equal(answer, "HTTP/1.1 401 Unauthorized", `${name}: not refused before the body`);
-  }
-  // A well-formed, fresh signature with the right token gets to send its body: no answer while it is incomplete.
-  const { answer, socket } = await headersOnly(w.port, { authorization: `Bearer ${TOKEN}`, "x-signature": forged }, 300);
-  socket.destroy();
-  assert.equal(answer, "");
-});
-
-test("unauthenticated slow bodies take no publishing slot: a signed request still gets 200 (MAX_IN_FLIGHT counts publishing only)", async (t) => {
-  const w = await start({ WEBHOOK_TOKEN: "", HMAC_SECRET: SECRET, MAX_IN_FLIGHT: "2" }, { now: () => Date.now() });
-  t.after(w.close);
-  const forged = `t=${Math.floor(Date.now() / 1000)},v1=${"0".repeat(64)}`; // passes the header check, not the HMAC
-  const slow = await Promise.all(Array.from({ length: 4 }, () => headersOnly(w.port, { "x-signature": forged }, 200)));
-  assert.ok(slow.every((x) => x.answer === ""), "a slow body was answered");
-  assert.equal(w.handler.active(), 4);
-  assert.equal(w.handler.inFlight(), 0);
-  const body = '{"a":1}';
-  const r = await w.send(body, { ...json, authorization: "", "x-signature": sign(SECRET, body, "", Date.now()) });
-  slow.forEach((x) => x.socket.destroy());
-  assert.equal(r.status, 200, `a signed request answered ${r.status} while 4 unauthenticated bodies were open`);
-});
-
-test("MAX_CONNECTIONS caps open connections", async (t) => {
-  const w = await start({ MAX_CONNECTIONS: "2" });
-  t.after(w.close);
-  assert.equal(w.server.maxConnections, 2);
-  const open = await Promise.all([1, 2].map(() => headersOnly(w.port, { authorization: `Bearer ${TOKEN}` }, 200)));
-  const third = await headersOnly(w.port, { authorization: `Bearer ${TOKEN}` }, 1000);
-  open.forEach((x) => x.socket.destroy());
-  assert.equal(third.answer, "");
-  assert.ok(third.socket.destroyed, "the connection beyond MAX_CONNECTIONS stayed open");
-});
-
-test("401 log lines: at most one per second, with the count of those left out", async (t) => {
-  let clock = NOW;
-  const w = await start({}, { now: () => clock });
-  t.after(w.close);
-  for (let i = 0; i < 5; i++) await w.send("x", { authorization: "Bearer nope" });
-  assert.equal(w.logs.filter((l) => l.startsWith("401")).length, 1);
-  clock += 1000;
-  await w.send("x", { authorization: "" });
-  const lines = w.logs.filter((l) => l.startsWith("401"));
-  assert.equal(lines.length, 2);
-  assert.match(lines[1], /no bearer token \(and 4 more 401s since the last line\)/);
 });
 
 test("the signature is checked over the gzip bytes on the wire, then the body is inflated", async (t) => {

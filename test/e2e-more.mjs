@@ -2,10 +2,13 @@
 //   9  the same idempotency key with a different body is new records; with the same body, the same records
 //   10 senders without the secret cannot take the publishing slots (MAX_IN_FLIGHT) of a signed sender
 //   11 a record larger than the stream accepts → 422, not 413 or 503
-//   12 SIGTERM while NATS is down → exit 0 within the grace + 2 s
+//   12 SIGTERM while NATS is down → exit 0 within the grace + 2 s (the drain's time limit is a precaution: a hanging
+//      drain was not reproduced, and this step also passes without the limit)
 //   13 bridge (sink → source → NATS) with the source SIGKILLed mid-traffic: nothing lost, nothing doubled
 //   14 Kafka broker down and up: 503 in bounded time, the same requests → 200, every record there, every copy marked
-//   15 Kafka loses the answer to a send it wrote (iptables): every record answered 200 is in the topic
+//   15 the broker's answers are dropped (iptables) while it keeps writing: every record answered 200 is in the topic,
+//      and a request answered 503 left at most PUBLISH_RETRIES + 1 copies. It does not detect the kafkajs idempotence
+//      hazard (src/publish-kafka.js): with idempotence on, it passes too.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { webhookDedupId } from "../src/dedup.js";
@@ -64,8 +67,9 @@ export async function moreSteps(ctx) {
     assert.equal(big.status, 422, `11: a record over max_msg_size answered ${big.status}: ${big.body}`);
     assert.equal(small.status, 200);
     assert.equal(await streamCount(jsm, s.name), 1);
-    assert.match(c.log(), /publish failed \(a record is larger than the broker accepts\) after 1 attempt/, "11: the too-large record was retried");
-    console.log("11 ok: a 2 KB record on a stream with max_msg_size 1000 → 422 after 1 attempt (not retried); a small one → 200");
+    assert.match(c.log(), /publish refused: record\(s\) 0 larger than the broker accepts \(0 of 1 records stored\)/, `11: no refusal logged:\n${c.log()}`);
+    assert.doesNotMatch(c.log(), /publish failed after/, "11: the too-large record was retried");
+    console.log("11 ok: a 2 KB record on a stream with max_msg_size 1000 → 422, refused before publishing, not retried; a small one → 200");
   }
 
   if (steps.includes(12)) {
@@ -80,7 +84,7 @@ export async function moreSteps(ctx) {
     assert.equal(during.status, 503);
     assert.equal(stopped.code, 0, `12: exit code ${stopped.code}:\n${c.log()}`);
     assert.ok(stopped.ms <= 5000, `12: exit took ${stopped.ms} ms with SHUTDOWN_GRACE_MS=3000`);
-    console.log(`12 ok: SIGTERM while NATS was down → exit code 0 after ${stopped.ms} ms (SHUTDOWN_GRACE_MS=3000)`);
+    console.log(`12 ok: SIGTERM while NATS was down → exit code 0 after ${stopped.ms} ms (SHUTDOWN_GRACE_MS=3000; the drain's time limit is a precaution, this also passes without it)`);
   }
 
   if (steps.includes(13)) {
@@ -139,9 +143,10 @@ export async function moreSteps(ctx) {
     const down = await Promise.all(reqs.map(send));
     down.forEach((a, i) => assert.equal(a.status, 503, `14: request ${i} answered ${a.status} while Kafka was down`));
     const worst = Math.round(Math.max(...down.map((a) => a.ms)));
-    assert.equal(await fetch(`${c.url}/readyz`).then((r) => r.status, () => 0), 503, "14: /readyz is not 503 after sends failed");
-    // 5 concurrent requests, 2 attempts each: at most 3 s waiting for the queue + 3 s sending per attempt, plus backoff.
-    assert.ok(worst < 15000, `14: a request waited ${worst} ms`);
+    // /readyz turns 503 when a send has actually failed, which can be after the requests' own deadlines answered them.
+    const toDown = await until("/readyz 503 after a failed send", async () => (await fetch(`${c.url}/readyz`).then((r) => r.status, () => 0)) === 503, 20000, 250);
+    // (PUBLISH_RETRIES + 1) x PUBLISH_TIMEOUT_MS + PUBLISH_BACKOFF_MS = 2 x 3000 + 500 ms, plus scheduling slack.
+    assert.ok(worst < 7500, `14: a request waited ${worst} ms`);
     docker("start", kafkaContainer);
     const started = Date.now();
     await until("Kafka back (/readyz)", async () => (await fetch(`${c.url}/readyz`).then((r) => r.status, () => 0)) === 200, 120000, 1000);
@@ -158,7 +163,7 @@ export async function moreSteps(ctx) {
     const missing = expected.filter((id) => !ids.includes(id));
     assert.deepEqual(missing, [], `14: ${missing.length} record(s) answered 200 are not in the topic`);
     assert.ok(ids.every((id) => expected.includes(id)), "14: a copy without the expected Http-Dedup-Id");
-    console.log(`14 ok: Kafka stopped → 5/5 requests 503 (slowest ${worst} ms); /readyz 200 again ${back} ms after start; the same requests → 200; all ${expected.length} records in the topic, ${got.length - expected.length} extra copies, every copy marked with its Http-Dedup-Id; /readyz was 503 while down`);
+    console.log(`14 ok: Kafka stopped → 5/5 requests 503 (slowest ${worst} ms); /readyz 200 again ${back} ms after start; the same requests → 200; all ${expected.length} records in the topic, ${got.length - expected.length} extra copies, every copy marked with its Http-Dedup-Id; /readyz turned 503 ${toDown} ms after the 503 answers`);
   }
 
   if (steps.includes(15)) {
@@ -181,8 +186,7 @@ export async function moreSteps(ctx) {
       iptables("-D", ...rule);
     }
     await sleep(2000);
-    // Until kafkajs has given up on r2 and reconnected, sends wait or fail (503). Each try sends a new one-record batch
-    // of the same size; the first one answered 200 is the one an idempotent producer would ack as r2's duplicate.
+    // Until the connection recovers, sends fail (503). Each try sends a new one-record request.
     let n = 0;
     await until("a send answered 200 after the answers came back", async () => (answers[`r3-${++n}`] = (await one(`r3-${n}`)).status) === 200, 90000, 1000);
     answers.r4 = (await one("r4")).status;
@@ -195,6 +199,10 @@ export async function moreSteps(ctx) {
     const lost = accepted.filter((n) => !names.includes(n));
     assert.deepEqual(lost, [], `15: answered 200 but not in the topic: ${lost.join(", ")} (topic holds ${names.join(", ")})`);
     assert.ok(accepted.length >= 3, "15: fewer than three requests were answered 200");
-    console.log(`15 ok: answers ${JSON.stringify(answers)}; the topic holds ${names.join(", ")}: all ${accepted.length} records answered 200 are there (r2, answered 503, stored ${names.filter((x) => x === "r2").length} time(s))`);
+    // PUBLISH_RETRIES=0 here: a request answered 503 may have been stored, at most once.
+    const copies = Object.fromEntries(Object.keys(answers).map((n) => [n, names.filter((x) => x === n).length]));
+    const over = Object.entries(copies).filter(([, k]) => k > 1);
+    assert.deepEqual(over, [], `15: more than PUBLISH_RETRIES + 1 = 1 copy: ${JSON.stringify(copies)}`);
+    console.log(`15 ok: answers ${JSON.stringify(answers)}; copies in the topic ${JSON.stringify(copies)}: every record answered 200 is there, none has more than PUBLISH_RETRIES + 1 = 1 copy (this step does not detect the idempotence hazard)`);
   }
 }

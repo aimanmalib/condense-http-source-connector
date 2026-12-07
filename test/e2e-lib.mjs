@@ -11,11 +11,18 @@ export { sleep };
 let nextPort = 18000 + Math.floor(Math.random() * 2000);
 export const freePort = () => nextPort++;
 
+// Waits until `fn` resolves truthy. A check that throws (the test's own NATS client still reconnecting after a broker
+// restart) counts as "not yet"; its last error is in the timeout message.
 export async function until(what, fn, ms = 30000, every = 100) {
   const t0 = Date.now();
+  let last = null;
   for (;;) {
-    if (await fn()) return Date.now() - t0;
-    if (Date.now() - t0 > ms) assert.fail(`timed out after ${ms} ms waiting for ${typeof what === "function" ? what() : what}`);
+    try {
+      if (await fn()) return Date.now() - t0;
+    } catch (err) {
+      last = err;
+    }
+    if (Date.now() - t0 > ms) assert.fail(`timed out after ${ms} ms waiting for ${typeof what === "function" ? what() : what}${last ? ` (last error: ${last.message})` : ""}`);
     await sleep(every);
   }
 }

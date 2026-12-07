@@ -35,7 +35,7 @@ const publish = async (records, mode, signal) => {
 const isReady = () => Boolean(driver?.isUp());
 
 const handler = cfg.mode === "webhook" ? webhookHandler({ cfg: cfg.webhook, keyField: cfg.keyField, publish, metrics, log, isReady }) : healthHandler(isReady);
-const server = createWebhookServer(handler, cfg.webhook?.requestTimeoutMs, cfg.webhook?.maxConnections);
+const server = createWebhookServer(handler, cfg.webhook?.requestTimeoutMs, cfg.webhook?.maxConnections ?? 0);
 let poller = null;
 let polling = null;
 

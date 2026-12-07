@@ -17,12 +17,13 @@ test("defaults: webhook on NATS", () => {
   assert.equal(c.nats.name, "condense-http-source");
   assert.equal(c.nats.auth.mechanism, "NONE");
   assert.equal(c.port, 8080);
-  assert.deepEqual(c.publish, { retries: 3, backoffMs: 200, timeoutMs: 5000 });
+  assert.deepEqual(c.publish, { retries: 1, backoffMs: 500, timeoutMs: 4000 });
   assert.equal(c.startupTimeoutMs, 600000);
   assert.equal(c.shutdownGraceMs, 10000);
   assert.equal(c.metrics.port, 0);
   const w = c.webhook;
-  assert.equal(w.maxConnections, 128);
+  assert.equal(w.maxConnections, 0, "no connection cap by default: idle sockets would lock senders out");
+  assert.equal(w.maxReading, 64);
   assert.deepEqual(
     [w.path, w.bodyFormat, w.maxBodyBytes, w.maxRecords, w.maxInFlight, w.requestTimeoutMs, w.signatureHeader, w.signatureMaxAgeS, w.idempotencyHeader],
     ["/", "auto", 1048576, 10000, 32, 10000, "x-signature", 300, "idempotency-key"],
@@ -77,7 +78,16 @@ test("exactly one broker; TARGET_BROKER when both are set; every setting of the 
   assert.ok(both.warnings.every((w) => /is a Kafka setting, but the output is NATS \(ignored: TARGET_BROKER=nats\)/.test(w)));
   const k = loadConfig({ ...kafka, NATS_URL: "nats://n:4222", STREAM_NAME: "S", TARGET_BROKER: "KAFKA" });
   assert.equal(k.output, "kafka");
-  assert.deepEqual(k.warnings.map((w) => w.split(" ")[0]), ["STREAM_NAME", "NATS_URL"]);
+  assert.deepEqual(k.warnings.map((w) => w.split(" ")[0]), ["NATS_URL", "STREAM_NAME"]);
+  // The warning names the variable that was set, alias included.
+  const alias = loadConfig({ ...nats, KAFKA_BOOTSTRAP_SERVERS: "b:9092", KAFKA_TOPIC: "t", TARGET_BROKER: "nats" });
+  assert.deepEqual(alias.warnings.map((w) => w.split(" ")[0]), ["KAFKA_BOOTSTRAP_SERVERS", "KAFKA_TOPIC"]);
+});
+
+test("two names for one setting with different values are refused", () => {
+  refused({ ...kafka, KAFKA_BOOTSTRAP_SERVERS: "other:9092" }, /KAFKA_BROKERS and KAFKA_BOOTSTRAP_SERVERS .* different values/);
+  refused({ ...kafka, KAFKA_TOPIC: "other" }, /OUTPUT_TOPIC and KAFKA_TOPIC .* different values/);
+  assert.equal(loadConfig({ ...kafka, KAFKA_BOOTSTRAP_SERVERS: "b1:9092", KAFKA_TOPIC: "fleet-in" }).kafka.topic, "fleet-in");
 });
 
 test("NATS_URL with credentials is refused without repeating the value", () => {
@@ -119,7 +129,7 @@ test("webhook authentication: one of token or signature, or an explicit opt-out"
 });
 
 test("webhook limits and formats", () => {
-  for (const [name, value] of [["MAX_BODY_BYTES", "0"], ["MAX_BODY_BYTES", String(2 ** 53 - 1)], ["MAX_CONNECTIONS", "0"], ["MAX_RECORDS_PER_REQUEST", "x"], ["MAX_IN_FLIGHT", "0"], ["REQUEST_TIMEOUT_MS", "5"], ["SIGNATURE_MAX_AGE_S", "0"], ["BODY_FORMAT", "xml"], ["PORT", "70000"]]) {
+  for (const [name, value] of [["MAX_BODY_BYTES", "0"], ["MAX_BODY_BYTES", String(2 ** 53 - 1)], ["MAX_CONNECTIONS", "-1"], ["MAX_READING", "0"], ["PUBLISH_TIMEOUT_MS", "999"], ["MAX_RECORDS_PER_REQUEST", "x"], ["MAX_IN_FLIGHT", "0"], ["REQUEST_TIMEOUT_MS", "5"], ["SIGNATURE_MAX_AGE_S", "0"], ["BODY_FORMAT", "xml"], ["PORT", "70000"]]) {
     refused({ ...nats, [name]: value }, new RegExp(name));
   }
   refused({ ...nats, WEBHOOK_PATH: "in" }, /WEBHOOK_PATH/);

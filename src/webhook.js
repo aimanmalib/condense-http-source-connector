@@ -1,8 +1,8 @@
 // MODE=webhook: the public HTTP listener. A request is answered 200 only after the broker stored every one of its
 // records; anything else (broker down, a publish that failed or timed out, shutting down) is 503 and promises nothing.
 // Limits are enforced while the body arrives, never after it was buffered. Everything that can be checked from the
-// headers (route, method, encoding, size, token, signature header) is checked before a byte of the body is read; open
-// connections are bounded by MAX_CONNECTIONS, publishing requests by MAX_IN_FLIGHT. Network-free apart from node:http; the
+// headers (route, method, encoding, size, token, signature header) is checked before a byte of the body is read.
+// Bodies being read are bounded by MAX_READING, requests publishing by MAX_IN_FLIGHT. Network-free apart from node:http; the
 // publisher, the clock and the readiness check are injected, so test/webhook.test.js drives it without a broker.
 import http from "node:http";
 import { setMaxListeners } from "node:events";
@@ -75,6 +75,7 @@ export function buildRecords(cfg, keyField, req, bodies, key, received) {
 // `publish(records, mode, signal)` resolves after the broker stored them all or throws PublishError.
 export function webhookHandler({ cfg, keyField = null, publish, metrics, log, isReady, now = () => Date.now() }) {
   let active = 0; // requests past the header checks: reading, parsing or publishing (shutdown waits for them)
+  let reading = 0; // requests whose body is being read (MAX_READING)
   let publishing = 0; // requests whose records are being published (MAX_IN_FLIGHT)
   let stopping = false;
   const health = healthHandler(isReady);
@@ -128,16 +129,23 @@ export function webhookHandler({ cfg, keyField = null, publish, metrics, log, is
     if (early) return unauthorized(req, res, early);
     // Cheap early refusal while every publishing slot is taken; the slot itself is taken after parsing.
     if (publishing >= cfg.maxInFlight) return refuse(req, res, 429, { error: "too many requests in flight" }, { "retry-after": "1" });
+    if (reading >= cfg.maxReading) return refuse(req, res, 503, { error: "too many bodies being read" }, { "retry-after": "1" });
+    // Only now may an `Expect: 100-continue` client send its body (the server hands such requests to this handler
+    // without answering 100 itself).
+    if (/100-continue/i.test(req.headers.expect || "")) res.writeContinue();
 
     active++;
     try {
       const received = new Date(now());
       let raw;
+      reading++;
       try {
         raw = await readBody(req, cfg.maxBodyBytes, cfg.requestTimeoutMs);
       } catch (err) {
         if (err instanceof BodyError) refuse(req, res, err.status, { error: err.message });
         return;
+      } finally {
+        reading--;
       }
       const keyHeader = cfg.idempotencyHeader ? one(req.headers[cfg.idempotencyHeader]) : undefined;
       const reason = afterBody(cfg, req.headers, raw, keyHeader || "", now());
@@ -167,7 +175,10 @@ export function webhookHandler({ cfg, keyField = null, publish, metrics, log, is
         if (outcome === "stored") return answer(res, 200, { accepted: records.length });
         // The broker will never take this record (larger than it accepts): 422, which a sender treats as a bad record,
         // not 413 or 503, which it would retry for ever.
-        if (outcome instanceof PublishError && outcome.tooLarge) return answer(res, 422, { error: "a record is larger than the broker accepts" });
+        if (outcome instanceof PublishError && outcome.tooLarge) {
+          const which = outcome.rejected.join(", ");
+          return answer(res, 422, { error: `record ${which} (counted from 0) is larger than the broker accepts`, records: outcome.rejected });
+        }
         if (outcome !== "stopped" && !(outcome instanceof PublishError)) throw outcome;
         return answer(res, 503, { error: "records not stored; retry later" }, { "retry-after": "5" });
       } finally {
@@ -186,6 +197,7 @@ export function webhookHandler({ cfg, keyField = null, publish, metrics, log, is
   return {
     handle,
     inFlight: () => publishing,
+    reading: () => reading,
     active: () => active,
     // New requests get 503 from now on.
     stop() {
@@ -222,7 +234,7 @@ export function healthHandler(isReady) {
   };
 }
 
-export function createWebhookServer(handler, requestTimeoutMs = 10000, maxConnections = 128) {
+export function createWebhookServer(handler, requestTimeoutMs = 10000, maxConnections = 0) {
   const server = http.createServer(
     {
       requestTimeout: 0, // the body has its own limit (REQUEST_TIMEOUT_MS); publishing may take longer than that
@@ -232,8 +244,9 @@ export function createWebhookServer(handler, requestTimeoutMs = 10000, maxConnec
     },
     (req, res) => handler.handle(req, res),
   );
-  // Node closes a connection beyond this as soon as it is accepted, before any request on it is parsed. With
-  // REQUEST_TIMEOUT_MS it bounds what senders without credentials can hold.
-  server.maxConnections = maxConnections;
+  // `Expect: 100-continue` requests go to the handler too, which sends 100 only after the checks that need no body.
+  server.on("checkContinue", (req, res) => handler.handle(req, res));
+  // Node closes a connection beyond the cap as soon as it is accepted. Off by default: idle connections count too.
+  if (maxConnections > 0) server.maxConnections = maxConnections;
   return server;
 }

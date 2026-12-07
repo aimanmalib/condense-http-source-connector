@@ -11,13 +11,15 @@ First release.
   `ALLOW_UNAUTHENTICATED=true`.
 - Body formats: ndjson, JSON array (each element stored as its exact text), or the whole body as one record (binary too);
   gzip with the inflated size limited while inflating. Limits for body size, records per request (enforced while
-  splitting), requests publishing at once, open connections and body arrival time.
+  splitting), requests publishing at once (`MAX_IN_FLIGHT`), bodies being read (`MAX_READING`), and header and body
+  arrival time; an optional connection cap (`MAX_CONNECTIONS`, off by default).
 - `MODE=poll`: calls an HTTP API on an interval, with headers or OAuth 2.0 client credentials, `ETag`, a dot path to the
   records, and publishing only records whose content changed per `ID_FIELD` (or every record of every poll). Backs off
   on failures and honours `Retry-After`. A batch the broker did not take is held in memory and published before the
   next call; a record the broker will never take is dropped and counted.
 - Output to NATS JetStream (waits for each PubAck, `Nats-Expected-Stream`, `Nats-Msg-Id` for deduplication, optional
-  subject per record key; the stream is checked, never created) or Kafka (`acks=-1`, not idempotent, one send at a
-  time, record key from `KEY_FIELD`, `Http-Dedup-Id` header). `TARGET_BROKER` chooses when both brokers' settings are
-  present.
+  subject per record key, record sizes checked before anything is published; the stream is checked, never created) or
+  Kafka (`acks=-1`, not idempotent, no kafkajs retries, one send at a time with group commit, too-large sends split
+  until the refused record is alone, record key from `KEY_FIELD`, `Http-Dedup-Id` header). `TARGET_BROKER` chooses when
+  both brokers' settings are present. `PUBLISH_TIMEOUT_MS` is the deadline of one attempt for a whole request.
 - `/healthz`, `/readyz`, Prometheus metrics on a separate port, graceful shutdown on SIGTERM.

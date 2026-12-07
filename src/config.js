@@ -122,8 +122,16 @@ function nats(env, servers) {
   };
 }
 
+// Two names for one setting (the second is the name other connectors use). Both set to different values is refused.
+function alias(env, name, other) {
+  const a = (env[name] || "").trim();
+  const b = (env[other] || "").trim();
+  if (a && b && a !== b) throw new ConfigError(`${name} and ${other} are two names for one setting and are set to different values; set one`);
+  return a || b;
+}
+
 function kafka(env, brokers) {
-  const topic = (env.OUTPUT_TOPIC || env.KAFKA_TOPIC || "").trim();
+  const topic = alias(env, "OUTPUT_TOPIC", "KAFKA_TOPIC").trim();
   if (!topic) throw new ConfigError("missing required variable(s): OUTPUT_TOPIC (or KAFKA_TOPIC)");
   const username = env.KAFKA_USERNAME || "";
   const password = env.KAFKA_PASSWORD || "";
@@ -230,7 +238,7 @@ function oauth2(env) {
   };
 }
 
-const WEBHOOK_ONLY = ["WEBHOOK_PATH", "WEBHOOK_TOKEN", "HMAC_SECRET", "SIGNATURE_HEADER", "SIGNATURE_MAX_AGE_S", "ALLOW_UNAUTHENTICATED", "BODY_FORMAT", "MAX_BODY_BYTES", "MAX_RECORDS_PER_REQUEST", "MAX_IN_FLIGHT", "MAX_CONNECTIONS", "REQUEST_TIMEOUT_MS", "IDEMPOTENCY_HEADER", "FORWARD_HEADERS"];
+const WEBHOOK_ONLY = ["WEBHOOK_PATH", "WEBHOOK_TOKEN", "HMAC_SECRET", "SIGNATURE_HEADER", "SIGNATURE_MAX_AGE_S", "ALLOW_UNAUTHENTICATED", "BODY_FORMAT", "MAX_BODY_BYTES", "MAX_RECORDS_PER_REQUEST", "MAX_IN_FLIGHT", "MAX_READING", "MAX_CONNECTIONS", "REQUEST_TIMEOUT_MS", "IDEMPOTENCY_HEADER", "FORWARD_HEADERS"];
 const POLL_ONLY = ["POLL_URL", "POLL_INTERVAL", "POLL_METHOD", "POLL_BODY", "POLL_HEADERS", "HTTP_TIMEOUT_MS", "HTTP_USER_AGENT", "RECORDS_PATH", "ID_FIELD", "POLL_EMIT", "POLL_REMEMBER", "POLL_MAX_BACKOFF", "POLL_MAX_BYTES", "OAUTH2_TOKEN_URL", "OAUTH2_CLIENT_ID", "OAUTH2_CLIENT_SECRET", "OAUTH2_SCOPE", "OAUTH2_AUDIENCE", "OAUTH2_AUTH_METHOD"];
 
 function webhook(env) {
@@ -261,8 +269,12 @@ function webhook(env) {
     maxRecords: int(env, "MAX_RECORDS_PER_REQUEST", 10000, 1),
     // Requests past authentication and parsing that are being published at once.
     maxInFlight: int(env, "MAX_IN_FLIGHT", 32, 1),
-    // Open connections, including those still sending a body (server.maxConnections).
-    maxConnections: int(env, "MAX_CONNECTIONS", 128, 1),
+    // Requests sending their body after passing the checks that need no body (token, signature header): the bound on
+    // memory held for bodies (MAX_READING x MAX_BODY_BYTES). More get 503.
+    maxReading: int(env, "MAX_READING", 64, 1),
+    // Open connections (server.maxConnections); 0 = no cap set by the connector. A cap counts idle connections too, so
+    // a flood of idle sockets would lock every sender out: that is a job for the load balancer or proxy in front.
+    maxConnections: int(env, "MAX_CONNECTIONS", 0, 0),
     requestTimeoutMs: int(env, "REQUEST_TIMEOUT_MS", 10000, 100),
   };
 }
@@ -305,12 +317,12 @@ function poll(env, version) {
 
 // Every setting of one broker. Without TARGET_BROKER a setting of the broker that is not used is refused (it would be
 // silently unused); with TARGET_BROKER the environment is expected to hold both sets, and it is ignored with a warning.
-const NATS_VARS = ["STREAM_NAME", "NATS_SUBJECT", "NATS_CLIENT_NAME", "NATS_AUTH_MECHANISM", "NATS_CREDS_FILE", "NATS_CREDS", "NATS_JWT", "NATS_NKEY", "NATS_USER_SEED", "NATS_TOKEN", "NATS_USERNAME", "NATS_PASSWORD", "NATS_TLS_ENABLED", "NATS_TLS_CA", "NATS_TLS_MODE", "NATS_TLS_CERT", "NATS_TLS_KEY", "NATS_TLS_INSECURE_SKIP_VERIFY"];
-const KAFKA_VARS = ["OUTPUT_TOPIC", "KAFKA_TOPIC", "KAFKA_USERNAME", "KAFKA_PASSWORD", "KAFKA_SASL_MECHANISM", "KAFKA_SSL", "KAFKA_CLIENT_ID"];
+const NATS_VARS = ["NATS_URL", "STREAM_NAME", "NATS_SUBJECT", "NATS_CLIENT_NAME", "NATS_AUTH_MECHANISM", "NATS_CREDS_FILE", "NATS_CREDS", "NATS_JWT", "NATS_NKEY", "NATS_USER_SEED", "NATS_TOKEN", "NATS_USERNAME", "NATS_PASSWORD", "NATS_TLS_ENABLED", "NATS_TLS_CA", "NATS_TLS_MODE", "NATS_TLS_CERT", "NATS_TLS_KEY", "NATS_TLS_INSECURE_SKIP_VERIFY"];
+const KAFKA_VARS = ["KAFKA_BROKERS", "KAFKA_BOOTSTRAP_SERVERS", "OUTPUT_TOPIC", "KAFKA_TOPIC", "KAFKA_USERNAME", "KAFKA_PASSWORD", "KAFKA_SASL_MECHANISM", "KAFKA_SSL", "KAFKA_CLIENT_ID"];
 
 export function loadConfig(env, version = "0.0.0") {
   const natsServers = list(env.NATS_URL);
-  const brokers = list(env.KAFKA_BROKERS || env.KAFKA_BOOTSTRAP_SERVERS);
+  const brokers = list(alias(env, "KAFKA_BROKERS", "KAFKA_BOOTSTRAP_SERVERS"));
   // A platform may set the variables of both brokers for every connector: TARGET_BROKER then says which one this
   // connector writes to (the same rule as SOURCE_BROKER in condense-http-sink-connector).
   const chosen = (env.TARGET_BROKER || "").trim().toLowerCase();
@@ -323,7 +335,7 @@ export function loadConfig(env, version = "0.0.0") {
   if (chosen === "kafka" && !brokers.length) throw new ConfigError("TARGET_BROKER=kafka needs KAFKA_BROKERS");
   const output = chosen || (natsServers.length ? "nats" : "kafka");
   const warnings = [];
-  const unused = output === "nats" ? [...KAFKA_VARS, ...(brokers.length ? ["KAFKA_BROKERS"] : [])] : [...NATS_VARS, ...(natsServers.length ? ["NATS_URL"] : [])];
+  const unused = output === "nats" ? KAFKA_VARS : NATS_VARS;
   for (const name of unused) {
     if (!(env[name] || "").trim()) continue;
     const message = `${name} is a ${output === "nats" ? "Kafka" : "NATS"} setting, but the output is ${output === "nats" ? "NATS" : "Kafka"}`;
@@ -347,9 +359,11 @@ export function loadConfig(env, version = "0.0.0") {
     kafka: output === "kafka" ? kafka(env, brokers) : null,
     keyField: dotPath(env, "KEY_FIELD"),
     publish: {
-      retries: int(env, "PUBLISH_RETRIES", 3, 0),
-      backoffMs: int(env, "PUBLISH_BACKOFF_MS", 200, 0),
-      timeoutMs: int(env, "PUBLISH_TIMEOUT_MS", 5000, 100),
+      // Worst-case answer time for a request whose broker does not answer: (PUBLISH_RETRIES + 1) x PUBLISH_TIMEOUT_MS
+      // plus the backoffs; with these defaults 2 x 4000 + 500 = 8.5 s, under the sink's 10 s HTTP timeout.
+      retries: int(env, "PUBLISH_RETRIES", 1, 0),
+      backoffMs: int(env, "PUBLISH_BACKOFF_MS", 500, 0),
+      timeoutMs: int(env, "PUBLISH_TIMEOUT_MS", 4000, 1000),
     },
     port,
     webhook: mode === "webhook" ? webhook(env) : null,

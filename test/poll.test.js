@@ -114,24 +114,50 @@ test("POLL_EMIT=all: a held batch keeps its dedup ids, so its retries collapse o
   assert.equal(tries[1], tries[2]);
 });
 
-test("a record too large for the broker is dropped with a log line and a metric; the rest is published; polling goes on", async () => {
-  let calls = 0;
-  const s = setup({ ID_FIELD: "id" }, {
-    answers: [{ body: '[{"id":1},{"id":2,"big":"xxxxxxxx"},{"id":3}]' }, { body: '[{"id":4}]' }],
-    publish: async (records) => {
-      calls++;
-      if (records.some((r) => r.value.toString().includes("big"))) throw Object.assign(new PublishError("max_payload"), { tooLarge: true });
-    },
-  });
+// A broker like NATS with the size check: refuses the whole publish, naming the too-large records, and stores nothing.
+function natsLike(stored, limit = 20) {
+  return async (records) => {
+    const rejected = records.flatMap((r, i) => (r.value.length > limit ? [i] : []));
+    if (rejected.length) throw new PublishError("too large", { tooLarge: true, rejected });
+    stored.push(...records.map((r) => r.value.toString()));
+  };
+}
+
+test("a record too large for the broker is dropped with a log line and a metric; the rest is published once; polling goes on", async () => {
+  const stored = [];
+  const s = setup({}, { answers: [{ body: '[{"a":0},{"a":1},{"a":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"a":3}]' }, { body: '[{"a":4}]' }] });
+  s.poller.publish = natsLike(stored);
   assert.equal((await s.poller.tick()).outcome, "ok");
-  assert.deepEqual(values(s.published), ['{"id":1}', '{"id":3}']);
+  assert.deepEqual(stored, ['{"a":0}', '{"a":1}', '{"a":3}'], "a record was stored twice in one tick, or lost");
   assert.match(s.metrics.render(), /records_dropped_total\{reason="too_large"\} 1/);
-  assert.ok(s.logs.some((l) => /dropped a polled record larger than the broker accepts \(id "2"\)/.test(l)));
+  assert.ok(s.logs.some((l) => /dropped a polled record larger than the broker accepts/.test(l)));
   assert.equal(s.poller.held(), 0);
   await s.poller.tick();
-  assert.deepEqual(values(s.published), ['{"id":1}', '{"id":3}', '{"id":4}'], "polling stopped after the drop");
-  assert.equal(s.poller.memory.get("2"), undefined, "a dropped record was remembered as published");
-  assert.ok(calls >= 4);
+  assert.deepEqual(stored, ['{"a":0}', '{"a":1}', '{"a":3}', '{"a":4}'], "polling stopped after the drop");
+});
+
+test("Kafka-like refusal (the others stored): nothing is published again in the same tick", async () => {
+  const stored = [];
+  const s = setup({ ID_FIELD: "id" }, { answers: [{ body: '[{"id":"a"},{"id":"b","p":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"id":"c"}]' }] });
+  s.poller.publish = async (records) => {
+    const rejected = records.flatMap((r, i) => (r.value.length > 20 ? [i] : []));
+    stored.push(...records.filter((_, i) => !rejected.includes(i)).map((r) => r.value.toString()));
+    if (rejected.length) throw new PublishError("too large", { tooLarge: true, rejected, storedAll: true, stored: records.length - rejected.length });
+  };
+  await s.poller.tick();
+  assert.deepEqual(stored, ['{"id":"a"}', '{"id":"c"}']);
+});
+
+test("POLL_EMIT=changed: a dropped record is remembered, so the same content is not refused, split and logged every poll", async () => {
+  const stored = [];
+  let calls = 0;
+  const s = setup({ ID_FIELD: "id" }, { answers: [{ body: '[{"id":"a"},{"id":"b","p":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"id":"c"}]' }] });
+  const inner = natsLike(stored);
+  s.poller.publish = (records) => (calls++, inner(records));
+  for (let i = 0; i < 3; i++) await s.poller.tick();
+  assert.deepEqual(stored, ['{"id":"a"}', '{"id":"c"}']);
+  assert.equal(calls, 2, `publish called ${calls} times over 3 identical polls`);
+  assert.equal(s.logs.filter((l) => /dropped/.test(l)).length, 1);
 });
 
 test("memory is bounded by POLL_REMEMBER: a forgotten id is published again", async () => {

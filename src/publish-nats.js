@@ -60,42 +60,65 @@ export function connectOptions(nats, authenticators) {
   };
 }
 
-// Publishes records in windows of WINDOW and waits for every PubAck. Each message names the stream it must land in
-// (Nats-Expected-Stream) and carries its dedup id as Nats-Msg-Id. On a failure, SendError.stored = the records before
-// the first one that failed, all of which the stream confirmed. `headers` = the client's header factory.
-export async function publishRecords(js, headers, records, nats) {
+// The headers one record is published with: its own, plus the stream it must land in (Nats-Expected-Stream) and its
+// dedup id (Nats-Msg-Id), so that their encoded size is what goes on the wire.
+function message(headers, r, nats) {
+  const h = headers();
+  for (const [name, value] of r.headers) h.append(name, value);
+  h.set("Nats-Expected-Stream", nats.stream);
+  if (r.dedupId) h.set("Nats-Msg-Id", r.dedupId);
+  return h;
+}
+
+const TOO_LARGE = (err) => /max_payload/i.test(err?.message || "") || err?.code === 10054 || /message size exceeds/i.test(err?.message || "");
+
+// Publishes records in windows of WINDOW and waits for every PubAck. Before anything is published, every record's
+// encoded size (payload + headers) is checked against the server's max_payload and the stream's max_msg_size: a record
+// the broker would refuse makes the whole request fail with nothing stored, instead of leaving its neighbours stored.
+// `deadline` (ms since epoch) bounds the whole call (PUBLISH_TIMEOUT_MS for the request, not per window). On a failure,
+// SendError.stored = the records before the first one that failed, all of which the stream confirmed. `headers` = the
+// client's header factory; `limits` = {maxPayload, maxMsgSize} (<= 0: no limit).
+export async function publishRecords(js, headers, records, nats, { deadline = Infinity, limits = {} } = {}) {
+  const messages = records.map((r) => message(headers, r, nats));
+  const sizes = messages.map((h, i) => h.encode().length + records[i].value.length);
+  const rejected = sizes.flatMap((n, i) => ((limits.maxPayload > 0 && n > limits.maxPayload) || (limits.maxMsgSize > 0 && n > limits.maxMsgSize) ? [i] : []));
+  if (rejected.length) {
+    throw new SendError(`NATS: record(s) ${rejected.join(", ")} larger than max_payload ${limits.maxPayload} or the stream's max_msg_size ${limits.maxMsgSize}`, 0, { tooLarge: true, rejected });
+  }
   let duplicates = 0;
   for (let i = 0; i < records.length; i += WINDOW) {
-    const window = records.slice(i, i + WINDOW);
+    const left = deadline - Date.now();
+    if (left <= 0) throw new SendError(`NATS: no PubAck within PUBLISH_TIMEOUT_MS for the request`, i);
     const results = await Promise.allSettled(
-      window.map((r) => {
-        const h = headers();
-        for (const [name, value] of r.headers) h.append(name, value);
-        return js.publish(subjectOf(nats.subject, r.key), r.value, {
-          headers: h,
+      records.slice(i, i + WINDOW).map((r, j) =>
+        js.publish(subjectOf(nats.subject, r.key), r.value, {
+          headers: messages[i + j],
           expect: { streamName: nats.stream },
           ...(r.dedupId ? { msgID: r.dedupId } : {}),
-        });
-      }),
+          ...(Number.isFinite(left) ? { timeout: Math.max(1, left) } : {}),
+        }),
+      ),
     );
     const bad = results.findIndex((r) => r.status === "rejected");
     duplicates += results.filter((r) => r.status === "fulfilled" && r.value.duplicate).length;
     if (bad !== -1) {
-      const err = results[bad].reason;
       // Larger than the server's max_payload (refused by the client), or than the stream's max_msg_size (JetStream API
-      // error 10054, "message size exceeds maximum allowed", measured against nats:2 in the sandbox).
-      const tooLarge = /max_payload/i.test(err?.message || "") || err?.code === 10054 || /message size exceeds/i.test(err?.message || "");
-      throw Object.assign(new SendError(`NATS: ${err?.message || err}`, i + bad), { tooLarge });
+      // error 10054, "message size exceeds maximum allowed", measured against nats:2 in the sandbox): only when the
+      // limits changed after they were read, since sizes were checked above.
+      const err = results[bad].reason;
+      const tooLarge = TOO_LARGE(err);
+      throw new SendError(`NATS: ${err?.message || err}`, i + bad, { tooLarge, rejected: tooLarge ? [i + bad] : [] });
     }
   }
   return { duplicates };
 }
 
 // The driver's send: while the connection is down the client would buffer a publish and send it after a reconnect,
-// possibly long after the request was answered 503; refusing at once avoids adding to that.
-export const natsSender = (js, headers, nats, isUp) => async (records) => {
+// possibly long after the request was answered 503; refusing at once avoids adding to that. `timeoutMs` is the deadline
+// of the whole call.
+export const natsSender = (js, headers, nats, isUp, limits = () => ({}), timeoutMs = Infinity) => async (records) => {
   if (!isUp()) throw new SendError("NATS connection is down", 0);
-  return publishRecords(js, headers, records, nats);
+  return publishRecords(js, headers, records, nats, { deadline: Date.now() + timeoutMs, limits: limits() });
 };
 
 // Errors that waiting will not fix: they need a person (credentials, permissions).
@@ -131,12 +154,17 @@ export async function natsDriver({ cfg, log, metrics, signal }) {
       } else if (s.type === "reconnect") {
         up = metrics.up = true;
         log("NATS connection is back");
+        jsm.streams.info(nats.stream).then((info) => (maxMsgSize = info.config.max_msg_size ?? -1), () => undefined);
       }
     }
   })().catch(() => undefined);
   nc.closed().then(() => (up = metrics.up = false));
 
-  const send = natsSender(js, headers, nats, () => up);
+  // The limits a record must fit: the server's max_payload (from the server's INFO, current after a reconnect) and the
+  // stream's max_msg_size (read at start and again after every reconnect).
+  let maxMsgSize = stream.config.max_msg_size ?? -1;
+  const limits = () => ({ maxPayload: nc.info?.max_payload ?? 0, maxMsgSize });
+  const send = natsSender(js, headers, nats, () => up, limits, publish.timeoutMs);
 
   return {
     send,

@@ -4,7 +4,7 @@
 //   SINK_DIR=<checkout of condense-http-sink-connector with node_modules> node test/e2e.mjs
 // Steps 2, 6 and 12 stop and start the NATS container (NATS_CONTAINER, default nats-e2e), step 14 the Kafka one
 // (KAFKA_CONTAINER, default kafka-e2e); step 15 needs E2E_IPTABLES=1 and passwordless sudo iptables. Steps 9-15 are in
-// test/e2e-more.mjs. E2E_STEPS=1,2 runs some steps.
+// test/e2e-more.mjs, 16-20 in test/e2e-limits.mjs. E2E_STEPS=1,2 runs some steps.
 // Every step prints one "N ok: ..." line with what it measured; any deviation exits non-zero.
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -17,6 +17,7 @@ import { sign } from "../src/sign.js";
 import { webhookDedupId, pollDedupId } from "../src/dedup.js";
 import { connector, post, slowPost, headersOnly, until, sleep, docker, status, streamMessages, streamCount, topicMessages, kafkaHeader, freePort } from "./e2e-lib.mjs";
 import { moreSteps } from "./e2e-more.mjs";
+import { limitSteps } from "./e2e-limits.mjs";
 
 const natsUrl = process.env.NATS_URL || "nats://127.0.0.1:4222";
 const user = "e2e";
@@ -24,7 +25,7 @@ const pass = process.env.NATS_E2E_PASS || "e2e-pass";
 const container = process.env.NATS_CONTAINER || "nats-e2e";
 const brokers = process.env.KAFKA_BROKERS || "127.0.0.1:9092";
 const saslBrokers = process.env.KAFKA_SASL_BROKERS || "127.0.0.1:9094";
-const steps = (process.env.E2E_STEPS || "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15").split(",").map(Number);
+const steps = (process.env.E2E_STEPS || Array.from({ length: 20 }, (_, i) => i + 1).join(",")).split(",").map(Number);
 const run = Date.now();
 const TOKEN = ["e2e", "tok", String(run)].join("-"); // built at run time: not a secret, and not mistaken for one
 const SECRET = ["e2e", "hmac", String(run)].join("-");
@@ -381,7 +382,9 @@ if (steps.includes(8)) {
   console.log(`8 ok: SIGTERM with 3 slow-body requests in flight and ${busyAfter} of 8 large requests unanswered → the 3 answered 200 after it, large ones ${busyOk}x 200 / ${8 - busyOk}x 503, stored = exactly the records of the 200s (${stored}); 5 later requests → 503, /readyz 503, exit code 0 ${exitMs} ms after SIGTERM`);
 }
 
-await moreSteps({ steps, run, jsm, kafka, natsBase, brokers, natsContainer: container, TOKEN, SECRET, auth, stream, topic, within, rec, ndjson, natsDown });
+const ctx = { steps, run, jsm, kafka, natsBase, brokers, natsContainer: container, TOKEN, SECRET, auth, stream, topic, within, rec, ndjson, natsDown };
+await moreSteps(ctx);
+await limitSteps(ctx);
 
 await admin.disconnect();
 await nc.close();
