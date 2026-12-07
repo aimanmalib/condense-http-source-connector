@@ -35,7 +35,6 @@ const isReady = () => Boolean(driver?.isUp());
 
 const handler = cfg.mode === "webhook" ? webhookHandler({ cfg: cfg.webhook, keyField: cfg.keyField, publish, metrics, log, isReady }) : healthHandler(isReady);
 const server = createWebhookServer(handler, cfg.webhook?.requestTimeoutMs);
-let poller = null;
 let polling = null;
 
 async function shutdown(signal) {
@@ -79,7 +78,7 @@ async function main() {
   if (stopping.signal.aborted) return;
   if (cfg.mode === "poll") {
     const p = cfg.poll;
-    poller = new Poller({ cfg: p, keyField: cfg.keyField, publish, log, metrics });
+    const poller = new Poller({ cfg: p, keyField: cfg.keyField, publish, log, metrics });
     log(`polling ${p.method} ${p.safeUrl} every ${p.intervalMs / 1000} s${p.idField ? `, ids at ${p.idField.join(".")}, emitting ${p.emit}` : ""}`);
     polling = poller.run(stopping.signal, hard.signal);
     await polling;
