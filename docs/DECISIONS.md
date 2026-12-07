@@ -2,19 +2,18 @@
 
 Newest first. Each entry: what was decided, why, and how to undo it.
 
-## D1 — One-way doors, answered before the first line of code (8 Dec 2026)
+## D1 — Choices that are expensive to change, answered before the first line of code (8 Dec 2026)
 
-House rule (`~/ops/PINTU-SEHALA.md` §2): a new repo answers six questions first. This is an open-source connector, not a
-product with accounts or money, so four of the six are "not applicable"; they are written down so nobody has to wonder.
+This is an open-source connector, not a product with accounts or money, so several of the usual questions are "not
+applicable"; they are written down so nobody has to wonder.
 
-| Door | Answer | Source |
-|---|---|---|
-| Stack | Node.js 22, plain ES modules, no build step; `kafkajs` and `@nats-io/*` clients. Same as `condense-http-sink-connector`, whose settings parser, signature scheme, OAuth client and metrics this repo reuses. Not TypeScript: PINTU-SEHALA §1 door 1 sets TypeScript for web products; this is a 600-line container with no UI, and its sibling is plain JS. | sink repo; PINTU-SEHALA §1 |
-| Data + institutions | Stateless. It stores nothing: records go from an HTTP request or response straight to the broker. No tenants. | this file |
-| Mobile | Not applicable. | — |
-| Payments | Not applicable. Apache-2.0, free. | LICENSE |
-| Hosting | Runs wherever the user runs it: a Condense custom connector, or any container runtime. Image on GHCR, public. Nothing is hosted by us. | sink repo release workflow |
-| Identity | No accounts. A webhook caller proves itself with a bearer token or an HMAC signature (the sink's scheme); polling signs in to the API with headers or OAuth 2.0 client credentials. | D3 |
+| Question | Answer |
+|---|---|
+| Stack | Node.js 22, plain ES modules, no build step; `kafkajs` and `@nats-io/*` clients. Same as `condense-http-sink-connector`, whose settings parser, signature scheme and OAuth client this repo reuses. Not TypeScript: it is a small container with no UI, and its sibling is plain JavaScript. |
+| Data | Stateless. It stores nothing: records go from an HTTP request or response straight to the broker. |
+| Payments | Not applicable. Apache-2.0, free. |
+| Hosting | Runs wherever the user runs it: a Condense custom connector, or any container runtime. Image on GHCR, public. Nothing is hosted by the author. |
+| Identity | No accounts. A webhook caller proves itself with a bearer token or an HMAC signature (the sink's scheme); polling signs in to the API with headers or OAuth 2.0 client credentials. |
 
 Undo: nothing to undo; a later decision replaces a row.
 
