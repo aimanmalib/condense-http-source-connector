@@ -2,6 +2,7 @@
 # Starts the two brokers the end-to-end test needs, as containers nats-e2e and kafka-e2e:
 #   NATS 2.15 with JetStream and one user (e2e), on 4222;
 #   Kafka 3.9.1 (the JVM image: kafka-native cannot do SASL/PLAIN), plaintext on 9092 and SASL/PLAIN on 9094.
+#   (With SASL enabled the image's start script stops unless KAFKA_OPTS is set; any value will do.)
 # Remove them afterwards with: docker rm -fv nats-e2e kafka-e2e
 set -euo pipefail
 PASS="${NATS_E2E_PASS:-e2e-pass}"
@@ -15,7 +16,7 @@ docker run -d --name kafka-e2e -p 9092:9092 -p 9094:9094 \
   -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT \
   -e KAFKA_SASL_ENABLED_MECHANISMS=PLAIN -e "KAFKA_LISTENER_NAME_SASL__PLAINTEXT_PLAIN_SASL_JAAS_CONFIG=$JAAS" \
   -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
-  -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 apache/kafka:3.9.1 >/dev/null
+  -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 -e KAFKA_OPTS=-Dkafka.e2e=1 apache/kafka:3.9.1 >/dev/null
 # An open port is not a ready broker (Docker's proxy accepts connections before Kafka listens): wait for the server's
 # own "started" line, and show its log if the container stops instead.
 for _ in $(seq 1 120); do
