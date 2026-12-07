@@ -1,0 +1,37 @@
+name: Bug report
+description: The connector lost, duplicated or changed records, crashed, or did not do what the README says.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration
+      description: The variables you set. Remove passwords, tokens, WEBHOOK_TOKEN, HMAC_SECRET and private URLs.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Connector log
+      description: The lines around the problem. The connector never prints secrets, but check before pasting.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: From the image tag or package.json, e.g. 0.3.0.
+    validations:
+      required: true
+  - type: input
+    id: endpoint
+    attributes:
+      label: Endpoint and Kafka
+      description: e.g. "Condense workspace, nginx in front of a Flask app".

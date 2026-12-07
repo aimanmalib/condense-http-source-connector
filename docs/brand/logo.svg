@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 112" width="112" height="112" role="img" aria-label="Condense HTTP Source">
+  <rect width="112" height="112" rx="24" fill="#16181d"/>
+  <g fill="none" stroke-linecap="round" stroke-width="7">
+    <path d="M22 56 H40" stroke="#f47230"/>
+    <path d="M32 46 L42 56 L32 66" stroke="#f47230" stroke-linejoin="round"/>
+    <path d="M42 56 C54 56 54 34 66 34 H90" stroke="#257de0"/>
+    <path d="M42 56 H90" stroke="#257de0"/>
+    <path d="M42 56 C54 56 54 78 66 78 H90" stroke="#257de0"/>
+  </g>
+</svg>

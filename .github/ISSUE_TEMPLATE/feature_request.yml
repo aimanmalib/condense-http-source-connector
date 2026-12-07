@@ -1,0 +1,16 @@
+name: Feature request
+description: Something the connector should do for your pipeline.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: The pipeline, the sender or API, the broker, and what is missing today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could work
+      description: Optional. A new variable, a header, a body format...

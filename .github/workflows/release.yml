@@ -1,0 +1,52 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+# One release at a time, so two tags pushed together cannot finish out of order and move `latest` back.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      # Every release is tagged vX.Y.Z and X.Y.Z. `latest` moves only for the highest final release: only tags of the
+      # exact form vX.Y.Z count (not v1.0.0-rc1, v1.0.0rc1 or vnext), and never an older one pushed again.
+      - id: tags
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          final='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          highest="$(git tag -l 'v*' --sort=-v:refname | grep -E "$final" | head -1 || true)"
+          tags="${image}:${GITHUB_REF_NAME}"
+          if [[ "$GITHUB_REF_NAME" =~ $final ]]; then
+            tags="${tags},${image}:${GITHUB_REF_NAME#v}"
+            [ "$highest" = "$GITHUB_REF_NAME" ] && tags="${tags},${image}:latest"
+          fi
+          echo "list=${tags}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Condense connector that takes records over HTTP (webhook or polling) into NATS JetStream or Kafka
+            org.opencontainers.image.licenses=Apache-2.0
+          tags: ${{ steps.tags.outputs.list }}
