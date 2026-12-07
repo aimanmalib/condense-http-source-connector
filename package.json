@@ -1,0 +1,40 @@
+{
+  "name": "condense-http-source-connector",
+  "version": "0.1.0",
+  "description": "Condense connector that takes records over HTTP (webhook or polling) and stores them in NATS JetStream or Apache Kafka, answering the sender only after the broker stored them",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aimanmalib/condense-http-source-connector.git"
+  },
+  "homepage": "https://github.com/aimanmalib/condense-http-source-connector#readme",
+  "bugs": {
+    "url": "https://github.com/aimanmalib/condense-http-source-connector/issues"
+  },
+  "keywords": [
+    "condense",
+    "kafka",
+    "nats",
+    "jetstream",
+    "http",
+    "webhook",
+    "connector",
+    "source"
+  ],
+  "author": "Muhammad Aiman",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@nats-io/jetstream": "^3.5.0",
+    "@nats-io/transport-node": "^3.5.0",
+    "dotenv": "^16.6.1",
+    "kafkajs": "^2.2.4"
+  },
+  "engines": {
+    "node": ">=20.3"
+  }
+}

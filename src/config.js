@@ -1,0 +1,337 @@
+// Reads and validates the connector settings from environment variables.
+// Every value that an operator may want to change lives here, so the other modules never read process.env. The parser
+// helpers and the NATS validation are those of condense-http-sink-connector, so one set of NATS settings works for both.
+
+export class ConfigError extends Error {}
+
+function list(raw) {
+  return (raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function int(env, name, fallback, min, max = Number.MAX_SAFE_INTEGER) {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new ConfigError(`${name} must be an integer ${max < Number.MAX_SAFE_INTEGER ? `from ${min} to ${max}` : `>= ${min}`}, got "${raw}"`);
+  }
+  return n;
+}
+
+function oneOf(env, name, allowed, fallback) {
+  const v = (env[name] || fallback).trim().toLowerCase();
+  if (!allowed.includes(v)) throw new ConfigError(`${name} must be one of ${allowed.join(", ")}, got "${env[name]}"`);
+  return v;
+}
+
+// Go-style durations, as the Condense NATS connectors take them: 500ms, 2s, 1m, 1h. A bare number is seconds.
+function duration(env, name, fallbackMs, minMs = 0) {
+  const raw = (env[name] ?? "").trim();
+  if (!raw) return fallbackMs;
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(raw);
+  if (!m) throw new ConfigError(`${name} must be a duration such as 500ms, 2s or 1m, got "${raw}"`);
+  const ms = Math.round(Number(m[1]) * { ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] || "s"]);
+  if (ms < minMs) throw new ConfigError(`${name} must be at least ${minMs} ms, got "${raw}"`);
+  return ms;
+}
+
+function bool(env, name, fallback = false) {
+  const raw = (env[name] ?? "").trim().toLowerCase();
+  if (!raw) return fallback;
+  if (["true", "1", "t", "yes"].includes(raw)) return true;
+  if (["false", "0", "f", "no"].includes(raw)) return false;
+  throw new ConfigError(`${name} must be true or false, got "${env[name]}"`);
+}
+
+// Inline PEM, possibly with escaped line breaks (a value pasted into a one-line settings field).
+const pem = (raw) => (raw || "").replace(/\\n/g, "\n").trim();
+
+// A dot path into a JSON record: `vehicleId`, `vehicle.id`. Empty = not set.
+function dotPath(env, name) {
+  const raw = (env[name] || "").trim();
+  if (!raw) return null;
+  const parts = raw.split(".");
+  if (parts.some((p) => !p)) throw new ConfigError(`${name} must be a dot path such as "id" or "vehicle.id", got "${raw}"`);
+  return parts;
+}
+
+const NATS_AUTH = ["NONE", "JWT_NKEY_FILE", "JWT_NKEY", "NKEY", "TOKEN", "USERNAME_PASSWORD"];
+
+// NATS JetStream as the output. The variable names and values are the ones the Condense NATS connectors use
+// (github.com/condense-io/nats-kafka-source-connector), so one set of settings works for both.
+function nats(env, servers) {
+  const missing = ["STREAM_NAME", "NATS_SUBJECT"].filter((n) => !(env[n] || "").trim());
+  if (missing.length) throw new ConfigError(`missing required variable(s): ${missing.join(", ")}`);
+  const subject = env.NATS_SUBJECT.trim();
+  // A literal subject: records are published to it (or to one token below it), so wildcards make no sense.
+  if (subject.split(".").some((t) => !t || /[\s*>]/.test(t))) {
+    throw new ConfigError(`NATS_SUBJECT must be a literal subject such as "fleet.events" (no wildcards, spaces or empty tokens), got "${subject}"`);
+  }
+  const mechanism = (env.NATS_AUTH_MECHANISM || "NONE").trim();
+  if (!NATS_AUTH.includes(mechanism)) throw new ConfigError(`NATS_AUTH_MECHANISM must be one of ${NATS_AUTH.join(", ")}, got "${env.NATS_AUTH_MECHANISM}"`);
+  const need = {
+    JWT_NKEY: ["NATS_JWT", "NATS_NKEY"],
+    NKEY: ["NATS_USER_SEED"],
+    TOKEN: ["NATS_TOKEN"],
+    USERNAME_PASSWORD: ["NATS_USERNAME", "NATS_PASSWORD"],
+  }[mechanism] || [];
+  const unset = need.filter((n) => !env[n]);
+  if (unset.length) throw new ConfigError(`NATS_AUTH_MECHANISM=${mechanism} needs ${unset.join(" and ")}`);
+  if (mechanism === "JWT_NKEY_FILE" && !env.NATS_CREDS_FILE && !env.NATS_CREDS) {
+    throw new ConfigError("NATS_AUTH_MECHANISM=JWT_NKEY_FILE needs NATS_CREDS_FILE or NATS_CREDS");
+  }
+  if (env.NATS_CREDS_FILE && mechanism !== "JWT_NKEY_FILE") throw new ConfigError("NATS_CREDS_FILE is set but NATS_AUTH_MECHANISM is not JWT_NKEY_FILE");
+
+  const tlsEnabled = bool(env, "NATS_TLS_ENABLED");
+  const tlsMode = (env.NATS_TLS_MODE || "").trim();
+  if (tlsMode && !["ONE_WAY_TLS", "MUTUAL_TLS"].includes(tlsMode)) throw new ConfigError(`NATS_TLS_MODE must be ONE_WAY_TLS or MUTUAL_TLS, got "${env.NATS_TLS_MODE}"`);
+  if (!tlsEnabled && (tlsMode || env.NATS_TLS_CA || env.NATS_TLS_CERT || env.NATS_TLS_KEY)) {
+    throw new ConfigError("NATS_TLS_* is set but NATS_TLS_ENABLED is not true: the connection would not use TLS");
+  }
+  if (tlsMode === "MUTUAL_TLS" && !(env.NATS_TLS_CERT && env.NATS_TLS_KEY)) throw new ConfigError("NATS_TLS_MODE=MUTUAL_TLS needs NATS_TLS_CERT and NATS_TLS_KEY");
+  if (bool(env, "NATS_TLS_INSECURE_SKIP_VERIFY")) {
+    throw new ConfigError("NATS_TLS_INSECURE_SKIP_VERIFY is not supported: give the server's CA in NATS_TLS_CA instead");
+  }
+  return {
+    servers,
+    // Logs never show credentials embedded in a URL.
+    safeServers: servers.map((u) => u.replace(/\/\/[^@/]*@/, "//***@")),
+    name: (env.NATS_CLIENT_NAME || "").trim() || "condense-http-source",
+    stream: env.STREAM_NAME.trim(),
+    subject,
+    auth: {
+      mechanism,
+      credsFile: (env.NATS_CREDS_FILE || "").trim(),
+      creds: env.NATS_CREDS || "",
+      jwt: (env.NATS_JWT || "").trim(),
+      nkey: (env.NATS_NKEY || "").trim(),
+      seed: (env.NATS_USER_SEED || "").trim(),
+      token: env.NATS_TOKEN || "",
+      username: env.NATS_USERNAME || "",
+      password: env.NATS_PASSWORD || "",
+    },
+    tls: tlsEnabled
+      ? { ca: pem(env.NATS_TLS_CA), cert: tlsMode === "MUTUAL_TLS" ? pem(env.NATS_TLS_CERT) : "", key: tlsMode === "MUTUAL_TLS" ? pem(env.NATS_TLS_KEY) : "" }
+      : null,
+  };
+}
+
+function kafka(env, brokers) {
+  const topic = (env.OUTPUT_TOPIC || env.KAFKA_TOPIC || "").trim();
+  if (!topic) throw new ConfigError("missing required variable(s): OUTPUT_TOPIC (or KAFKA_TOPIC)");
+  const username = env.KAFKA_USERNAME || "";
+  const password = env.KAFKA_PASSWORD || "";
+  if (Boolean(username) !== Boolean(password)) throw new ConfigError("set both KAFKA_USERNAME and KAFKA_PASSWORD, or neither");
+  return {
+    brokers,
+    topic,
+    clientId: (env.KAFKA_CLIENT_ID || "").trim() || "condense-http-source",
+    username,
+    password,
+    saslMechanism: oneOf(env, "KAFKA_SASL_MECHANISM", ["scram-sha-512", "scram-sha-256", "plain"], "scram-sha-512"),
+    ssl: bool(env, "KAFKA_SSL"),
+  };
+}
+
+// RFC 9110 field value: visible ASCII, Latin-1 (obs-text), space and tab.
+export const FIELD_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+const trimHttp = (v) => v.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+
+function validName(v) {
+  try {
+    new Headers({ [v]: "x" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A request header the connector reads (signature, idempotency key). "none" turns it off.
+function headerName(env, name, fallback) {
+  const v = (env[name] ?? fallback).trim().toLowerCase();
+  if (v === "none" || v === "") return "";
+  if (!validName(v)) throw new ConfigError(`${name} is not a valid header name: "${env[name]}"`);
+  return v;
+}
+
+// Headers the connector puts on every record; a forwarded request header of the same name would be ambiguous.
+export const OWN_RECORD_HEADERS = ["http-source", "http-received-at", "http-content-type", "idempotency-key", "http-record-index", "http-dedup-id", "http-url", "http-record-id"];
+// Never copied onto records: they carry credentials, and NATS acts on "Nats-*" headers when a message is stored.
+const SECRET_HEADERS = ["authorization", "proxy-authorization", "cookie"];
+
+function forwardHeaders(raw, signatureHeader, idempotencyHeader) {
+  const out = list(raw).map((s) => s.toLowerCase());
+  for (const h of out) {
+    if (!validName(h)) throw new ConfigError(`FORWARD_HEADERS has an invalid header name: "${h}"`);
+    if (SECRET_HEADERS.includes(h) || h === signatureHeader) throw new ConfigError(`FORWARD_HEADERS cannot copy "${h}": it carries a credential`);
+    if (h.startsWith("nats-")) throw new ConfigError(`FORWARD_HEADERS cannot copy "${h}": NATS acts on Nats-* headers`);
+    if (OWN_RECORD_HEADERS.includes(h) || h === idempotencyHeader) throw new ConfigError(`FORWARD_HEADERS cannot copy "${h}": the connector sets it`);
+  }
+  if (new Set(out).size !== out.length) throw new ConfigError("FORWARD_HEADERS names a header twice");
+  return out;
+}
+
+// POLL_HEADERS: sent on every poll. Same checks as the sink's HTTP_HEADERS.
+const RESERVED_POLL_HEADERS = ["content-length", "content-encoding", "user-agent", "host", "transfer-encoding", "connection", "if-none-match"];
+function pollHeaders(raw) {
+  if (!raw) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ConfigError('POLL_HEADERS must be a JSON object, e.g. {"Authorization":"Bearer ..."}');
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ConfigError("POLL_HEADERS must be a JSON object");
+  const out = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    const name = k.toLowerCase();
+    if (typeof v !== "string") throw new ConfigError(`POLL_HEADERS value for "${k}" must be a string`);
+    if (!validName(name) || !FIELD_VALUE.test(trimHttp(v))) throw new ConfigError(`POLL_HEADERS has an invalid header name or value for "${k}"`);
+    if (RESERVED_POLL_HEADERS.includes(name)) throw new ConfigError(`POLL_HEADERS cannot set "${k}"${name === "user-agent" ? " (use HTTP_USER_AGENT)" : ""}`);
+    if (name in out) throw new ConfigError(`POLL_HEADERS sets "${k}" twice`);
+    out[name] = v;
+  }
+  return out;
+}
+
+function httpUrl(env, name) {
+  const raw = (env[name] || "").trim();
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new ConfigError(`${name} is not a valid URL`);
+  }
+  if (!["http:", "https:"].includes(parsed.protocol)) throw new ConfigError(`${name} must start with http:// or https://`);
+  if (parsed.username || parsed.password) throw new ConfigError(`${name} cannot carry a user name or password; use POLL_HEADERS or OAUTH2_*`);
+  return parsed;
+}
+
+// OAuth 2.0 client credentials (RFC 6749 §4.4) for polling. Off unless OAUTH2_TOKEN_URL is set.
+function oauth2(env) {
+  if (!(env.OAUTH2_TOKEN_URL || "").trim()) return null;
+  const parsed = httpUrl(env, "OAUTH2_TOKEN_URL");
+  const clientId = env.OAUTH2_CLIENT_ID || "";
+  const clientSecret = env.OAUTH2_CLIENT_SECRET || "";
+  if (!clientId || !clientSecret) throw new ConfigError("OAUTH2_TOKEN_URL needs OAUTH2_CLIENT_ID and OAUTH2_CLIENT_SECRET");
+  return {
+    tokenUrl: parsed.href,
+    clientId,
+    clientSecret,
+    scope: (env.OAUTH2_SCOPE || "").trim(),
+    audience: (env.OAUTH2_AUDIENCE || "").trim(),
+    authMethod: oneOf(env, "OAUTH2_AUTH_METHOD", ["basic", "post"], "basic"),
+  };
+}
+
+const WEBHOOK_ONLY = ["WEBHOOK_PATH", "WEBHOOK_TOKEN", "HMAC_SECRET", "SIGNATURE_HEADER", "SIGNATURE_MAX_AGE_S", "ALLOW_UNAUTHENTICATED", "BODY_FORMAT", "MAX_BODY_BYTES", "MAX_RECORDS_PER_REQUEST", "MAX_IN_FLIGHT", "REQUEST_TIMEOUT_MS", "IDEMPOTENCY_HEADER", "FORWARD_HEADERS"];
+const POLL_ONLY = ["POLL_URL", "POLL_INTERVAL", "POLL_METHOD", "POLL_BODY", "POLL_HEADERS", "HTTP_TIMEOUT_MS", "HTTP_USER_AGENT", "RECORDS_PATH", "ID_FIELD", "POLL_EMIT", "POLL_REMEMBER", "POLL_MAX_BACKOFF", "POLL_MAX_BYTES", "OAUTH2_TOKEN_URL", "OAUTH2_CLIENT_ID", "OAUTH2_CLIENT_SECRET", "OAUTH2_SCOPE", "OAUTH2_AUDIENCE", "OAUTH2_AUTH_METHOD"];
+
+function webhook(env) {
+  const path = (env.WEBHOOK_PATH || "/").trim();
+  if (!/^\/[\x21-\x7e]*$/.test(path) || /[?#]/.test(path)) throw new ConfigError(`WEBHOOK_PATH must be a path starting with "/" (no query string), got "${path}"`);
+  if (["/healthz", "/readyz"].includes(path)) throw new ConfigError(`WEBHOOK_PATH cannot be ${path}: that is the health check`);
+  const signatureHeader = headerName(env, "SIGNATURE_HEADER", "x-signature");
+  const idempotencyHeader = headerName(env, "IDEMPOTENCY_HEADER", "idempotency-key");
+  const token = env.WEBHOOK_TOKEN || "";
+  const hmacSecret = env.HMAC_SECRET || "";
+  if (token && !/^[\x21-\x7e]+$/.test(token)) throw new ConfigError("WEBHOOK_TOKEN must be visible ASCII without spaces (it is sent in a header)");
+  if (hmacSecret && !signatureHeader) throw new ConfigError("HMAC_SECRET is set but SIGNATURE_HEADER is none: there is no header to read the signature from");
+  const allowUnauthenticated = bool(env, "ALLOW_UNAUTHENTICATED");
+  if (!token && !hmacSecret && !allowUnauthenticated) {
+    throw new ConfigError("set WEBHOOK_TOKEN or HMAC_SECRET (or both); a listener without authentication needs ALLOW_UNAUTHENTICATED=true");
+  }
+  return {
+    path,
+    token,
+    hmacSecret,
+    signatureHeader,
+    signatureMaxAgeS: int(env, "SIGNATURE_MAX_AGE_S", 300, 1),
+    idempotencyHeader,
+    forwardHeaders: forwardHeaders(env.FORWARD_HEADERS, signatureHeader, idempotencyHeader),
+    bodyFormat: oneOf(env, "BODY_FORMAT", ["auto", "ndjson", "json-array", "single"], "auto"),
+    maxBodyBytes: int(env, "MAX_BODY_BYTES", 1048576, 1),
+    maxRecords: int(env, "MAX_RECORDS_PER_REQUEST", 10000, 1),
+    maxInFlight: int(env, "MAX_IN_FLIGHT", 32, 1),
+    requestTimeoutMs: int(env, "REQUEST_TIMEOUT_MS", 30000, 100),
+  };
+}
+
+function poll(env, version) {
+  if (!(env.POLL_URL || "").trim()) throw new ConfigError("MODE=poll needs POLL_URL");
+  const url = httpUrl(env, "POLL_URL");
+  const method = oneOf(env, "POLL_METHOD", ["get", "post"], "get").toUpperCase();
+  if (env.POLL_BODY && method !== "POST") throw new ConfigError("POLL_BODY is set but POLL_METHOD is not POST");
+  const idField = dotPath(env, "ID_FIELD");
+  if ((env.POLL_EMIT || "").trim() && !idField) throw new ConfigError("POLL_EMIT needs ID_FIELD: without an id every record of every poll is published");
+  const intervalMs = duration(env, "POLL_INTERVAL", 30000, 1000);
+  const maxBackoffMs = duration(env, "POLL_MAX_BACKOFF", 300000, 1000);
+  if (maxBackoffMs < intervalMs) throw new ConfigError("POLL_MAX_BACKOFF must be at least POLL_INTERVAL");
+  const headers = pollHeaders(env.POLL_HEADERS);
+  const userAgent = (env.HTTP_USER_AGENT || "").trim() || `condense-http-source/${version}`;
+  if (!FIELD_VALUE.test(userAgent)) throw new ConfigError("HTTP_USER_AGENT is not a valid header value");
+  const auth = oauth2(env);
+  if (auth && "authorization" in headers) throw new ConfigError("POLL_HEADERS cannot set Authorization when OAUTH2_TOKEN_URL is set");
+  return {
+    url: url.href,
+    // Logs show the origin; record headers show origin + path. A query string can carry a key.
+    safeUrl: url.origin,
+    recordUrl: url.origin + url.pathname,
+    method,
+    body: method === "POST" ? env.POLL_BODY || "" : null,
+    headers,
+    userAgent,
+    timeoutMs: int(env, "HTTP_TIMEOUT_MS", 10000, 100),
+    oauth2: auth,
+    intervalMs,
+    maxBackoffMs,
+    recordsPath: dotPath(env, "RECORDS_PATH"),
+    idField,
+    emit: idField ? oneOf(env, "POLL_EMIT", ["changed", "all"], "changed") : "all",
+    remember: int(env, "POLL_REMEMBER", 100000, 1),
+    maxBytes: int(env, "POLL_MAX_BYTES", 10485760, 1),
+  };
+}
+
+export function loadConfig(env, version = "0.0.0") {
+  const natsServers = list(env.NATS_URL);
+  const brokers = list(env.KAFKA_BROKERS || env.KAFKA_BOOTSTRAP_SERVERS);
+  if (natsServers.length && brokers.length) throw new ConfigError("set NATS_URL or KAFKA_BROKERS (KAFKA_BOOTSTRAP_SERVERS), not both: one connector writes to one broker");
+  if (!natsServers.length && !brokers.length) throw new ConfigError("set NATS_URL (NATS JetStream) or KAFKA_BROKERS (Apache Kafka; alias KAFKA_BOOTSTRAP_SERVERS)");
+  const output = natsServers.length ? "nats" : "kafka";
+  const foreign = output === "nats" ? ["OUTPUT_TOPIC", "KAFKA_TOPIC", "KAFKA_USERNAME", "KAFKA_PASSWORD"] : ["STREAM_NAME", "NATS_SUBJECT", "NATS_AUTH_MECHANISM"];
+  for (const name of foreign) {
+    if ((env[name] || "").trim()) throw new ConfigError(`${name} is a ${output === "nats" ? "Kafka" : "NATS"} setting, but the output is ${output === "nats" ? "NATS (NATS_URL)" : "Kafka (KAFKA_BROKERS)"}`);
+  }
+
+  const mode = oneOf(env, "MODE", ["webhook", "poll"], "webhook");
+  for (const name of mode === "webhook" ? POLL_ONLY : WEBHOOK_ONLY) {
+    if ((env[name] || "").trim()) throw new ConfigError(`${name} is a ${mode === "webhook" ? "poll" : "webhook"} setting, but MODE=${mode}`);
+  }
+
+  const port = int(env, "PORT", 8080, 1, 65535);
+  const metricsPort = int(env, "METRICS_PORT", 0, 0, 65535);
+  if (metricsPort && metricsPort === port) throw new ConfigError("METRICS_PORT must differ from PORT: metrics are never served on the webhook port");
+  return {
+    mode,
+    output,
+    nats: output === "nats" ? nats(env, natsServers) : null,
+    kafka: output === "kafka" ? kafka(env, brokers) : null,
+    keyField: dotPath(env, "KEY_FIELD"),
+    publish: {
+      retries: int(env, "PUBLISH_RETRIES", 3, 0),
+      backoffMs: int(env, "PUBLISH_BACKOFF_MS", 200, 0),
+      timeoutMs: int(env, "PUBLISH_TIMEOUT_MS", 5000, 100),
+    },
+    port,
+    webhook: mode === "webhook" ? webhook(env) : null,
+    poll: mode === "poll" ? poll(env, version) : null,
+    // How long start-up waits for the broker and the stream or topic before exiting with code 1; 0 = wait for ever.
+    startupTimeoutMs: int(env, "STARTUP_TIMEOUT_S", 600, 0) * 1000,
+    shutdownGraceMs: int(env, "SHUTDOWN_GRACE_MS", 10000, 0),
+    metrics: { port: metricsPort, host: (env.METRICS_HOST || "0.0.0.0").trim() },
+  };
+}
