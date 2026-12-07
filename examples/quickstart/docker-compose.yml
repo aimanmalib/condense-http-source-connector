@@ -1,0 +1,28 @@
+# Quick start: NATS with JetStream, a stream, and this connector in webhook mode with a bearer token.
+#   docker compose up --build -d
+#   curl ... (see the README)
+services:
+  nats:
+    image: nats:2.15.3
+    command: ["-js"]
+    ports:
+      - "4222:4222"
+
+  # Creates the stream the connector writes to; the connector never creates or changes it.
+  stream:
+    image: natsio/nats-box:0.18.1
+    depends_on: [nats]
+    restart: on-failure
+    command: ["nats", "--server", "nats://nats:4222", "stream", "add", "EVENTS", "--subjects", "events.>", "--defaults"]
+
+  connector:
+    build: ../..
+    depends_on: [nats]
+    ports:
+      - "8080:8080"
+    environment:
+      NATS_URL: nats://nats:4222
+      STREAM_NAME: EVENTS
+      NATS_SUBJECT: events.in
+      KEY_FIELD: vehicleId
+      WEBHOOK_TOKEN: quickstart-token

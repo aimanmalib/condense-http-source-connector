@@ -2,12 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { publisher, record, SendError, PublishError } from "../src/publish.js";
 import { covers, wantedSubjects, subjectOf, connectOptions, publishRecords, natsSender } from "../src/publish-nats.js";
-import { kafkaMessage, permanentKafkaError, kafkaSender, chunks, estimateBytes } from "../src/publish-kafka.js";
-import { createRequire } from "node:module";
 import { Metrics } from "../src/metrics.js";
 import { loadConfig } from "../src/config.js";
 
 const noSleep = async () => {};
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 const recs = (n) => Array.from({ length: n }, (_, i) => record(Buffer.from(String(i))));
 
 test("a failed send is retried PUBLISH_RETRIES times from the first record not stored, then fails as a whole", async () => {
@@ -45,11 +44,11 @@ test("a record too large for the broker is not retried; the error names it and t
   await assert.rejects(publish(recs(3), "webhook"), (err) => err instanceof PublishError && err.tooLarge && err.stored === 0 && err.rejected.join() === "1");
   assert.equal(calls, 1);
   assert.match(logs[0], /record\(s\) 1 larger than the broker accepts \(0 of 3 records stored\)/);
-  // Kafka: the others are stored (storedAll); after an earlier partial attempt the indexes are those of the whole list.
+  // After an earlier partial attempt, indexes and the stored count are those of the whole list.
   let n = 0;
-  const kafkaLike = publisher({ send: async () => { if (n++ === 0) throw new SendError("timeout", 2); throw new SendError("too big", 0, { tooLarge: true, rejected: [0], storedAll: true }); } }, { retries: 3, backoffMs: 1 }, { sleep: noSleep, log: (m) => logs.push(m) });
-  await assert.rejects(kafkaLike(recs(4), "webhook"), (err) => err.rejected.join() === "2" && err.stored === 3 && err.storedAll);
-  assert.match(logs[1], /\(3 of 4 records stored\)/);
+  const later = publisher({ send: async () => { if (n++ === 0) throw new SendError("timeout", 2); throw new SendError("too big", 1, { tooLarge: true, rejected: [1] }); } }, { retries: 3, backoffMs: 1 }, { sleep: noSleep, log: (m) => logs.push(m) });
+  await assert.rejects(later(recs(5), "webhook"), (err) => err.rejected.join() === "3" && err.stored === 3);
+  assert.match(logs[1], /record\(s\) 3 larger than the broker accepts \(3 of 5 records stored\)/);
 });
 
 test("shutdown stops the retries", async () => {
@@ -169,6 +168,31 @@ test("NATS: a refusal by the stream's max_msg_size reads the stream again first;
   assert.equal(js.calls.length, 1);
 });
 
+test("NATS: the stream re-read is bounded by the deadline and happens at most once a second per process", async () => {
+  const js = fakeJs();
+  let reads = 0;
+  const slowRefresh = async () => { reads++; await tick(3000); };
+  const send = natsSender(js, fakeHeaders, S, () => true, () => ({ maxPayload: 1048576, maxMsgSize: 50 }), 200, slowRefresh);
+  const t0 = Date.now();
+  await assert.rejects(send([record(Buffer.from("x".repeat(500)))]), (err) => err.tooLarge);
+  assert.ok(Date.now() - t0 < 1000, `the re-read held the request ${Date.now() - t0} ms`);
+  for (let i = 0; i < 20; i++) await assert.rejects(send([record(Buffer.from("x".repeat(500)))]));
+  assert.equal(reads, 1, "senders made the connector read the stream once per request");
+  await tick(1050);
+  await assert.rejects(send([record(Buffer.from("x".repeat(500)))]));
+  assert.equal(reads, 2);
+});
+
+test("NATS: shutdown stops a request between windows and during one", async () => {
+  const stop = new AbortController();
+  let calls = 0;
+  const js = { publish: async () => { if (++calls === 200) stop.abort(); await tick(calls > 128 ? 5000 : 0); return { stream: "S", duplicate: false }; } };
+  const t0 = Date.now();
+  await assert.rejects(natsSender(js, fakeHeaders, S, () => true)(recs(1000), stop.signal), (err) => err instanceof SendError && err.stored === 128 && /stopping/.test(err.message));
+  assert.ok(Date.now() - t0 < 1000);
+  assert.equal(calls, 256, "a window was started after shutdown");
+});
+
 test("NATS: PUBLISH_TIMEOUT_MS is the deadline of the whole request, not of each window", async () => {
   const js = { calls: 0, publish: async (s, d, o) => { js.calls++; await new Promise((r) => setTimeout(r, 30)); return { stream: "S", duplicate: false, timeout: o.timeout }; } };
   const t0 = Date.now();
@@ -208,14 +232,6 @@ test("NATS: connection options carry the configured authenticator and TLS", () =
   assert.equal(o.name, "condense-http-source");
 });
 
-test("Kafka: message shape, repeated header names, permanent errors", () => {
-  const m = kafkaMessage(record(Buffer.from("v"), { key: "k", headers: [["a", "1"], ["a", "2"], ["b", "3"]], dedupId: "d" }));
-  assert.deepEqual(m, { key: "k", value: Buffer.from("v"), headers: { a: ["1", "2"], b: "3", "Http-Dedup-Id": "d" } });
-  assert.ok(permanentKafkaError({ type: "TOPIC_AUTHORIZATION_FAILED" }));
-  assert.ok(permanentKafkaError({ name: "KafkaJSSASLAuthenticationError" }));
-  assert.ok(!permanentKafkaError({ type: "UNKNOWN_TOPIC_OR_PARTITION" }));
-});
-
 test("NATS: while the connection is down a send is refused at once; nothing reaches the client", async () => {
   const js = fakeJs();
   let up = false;
@@ -237,94 +253,4 @@ test("NATS: a stream that already has a record (duplicate PubAck) counts as stor
 test("NATS: the stream's max_msg_size refusal (JetStream error 10054) is too large, not a failure to retry", async () => {
   const js = { publish: async () => { throw Object.assign(new Error("message size exceeds maximum allowed"), { code: 10054 }); } };
   await assert.rejects(publishRecords(js, fakeHeaders, [record(Buffer.from("x"))], { subject: "in", stream: "S" }), (err) => err.tooLarge === true);
-});
-
-const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
-const big = (n, bytes) => Array.from({ length: n }, (_, i) => record(Buffer.alloc(bytes, 97 + (i % 26))));
-const TL = () => Object.assign(new Error("too big"), { type: "MESSAGE_TOO_LARGE" });
-
-test("Kafka: the size estimate is never below what kafkajs puts on the wire", async () => {
-  const require = createRequire(import.meta.url);
-  const { RecordBatch } = require("kafkajs/src/protocol/recordBatch/v0");
-  const Record = require("kafkajs/src/protocol/recordBatch/record/v0");
-  const hdrs = [["Http-Source", "webhook"], ["Http-Received-At", new Date().toISOString()], ["Http-Content-Type", "application/x-ndjson"], ["Idempotency-Key", "k-1-2"], ["Http-Record-Index", "123"]];
-  for (const [n, size, headers, key] of [[1, 1, [], null], [1000, 1, [], null], [1000, 100, hdrs, "V1"], [2, 200000, hdrs, null], [5000, 2, hdrs, "abc"]]) {
-    const recs = Array.from({ length: n }, () => record(Buffer.alloc(size, 120), { key, headers, dedupId: "0123456789abcdef".repeat(2) }));
-    const wire = (await RecordBatch({ compression: 0, records: recs.map((r, i) => Record({ offsetDelta: i, timestampDelta: 0, ...kafkaMessage(r) })), firstTimestamp: Date.now(), maxTimestamp: Date.now(), producerId: -1, producerEpoch: 0, firstSequence: 0, partitionLeaderEpoch: 0, lastOffsetDelta: n - 1 })).buffer.length;
-    const estimate = 100 + recs.reduce((t, r) => t + estimateBytes(r), 0);
-    assert.ok(estimate >= wire, `${n} x ${size} B: estimate ${estimate} < wire ${wire}`);
-  }
-});
-
-test("Kafka: a request is cut into consecutive chunks of at most KAFKA_BATCH_BYTES estimated bytes, sent in order", async () => {
-  const recs = big(10, 300); // about 316 bytes each
-  const parts = chunks(recs, 1000);
-  assert.deepEqual(parts, [[0, 2], [2, 4], [4, 6], [6, 8], [8, 10]]);
-  assert.deepEqual(chunks(big(3, 5000), 1000), [[0, 1], [1, 2], [2, 3]], "a record over the limit is a chunk of its own");
-  const sent = [];
-  const send = kafkaSender(async (r) => sent.push(r.map((x) => x.value[0])), { timeoutMs: 1000, batchBytes: 1000 });
-  await send(recs);
-  assert.deepEqual(sent.flat(), recs.map((r) => r.value[0]));
-  assert.equal(sent.length, 5);
-});
-
-test("Kafka: a later chunk failing after earlier ones were stored → stored = those; the retry resumes there; nothing sent twice in one attempt", async () => {
-  const sent = [];
-  let n = 0;
-  const send = kafkaSender(async (r) => { sent.push(r.map((x) => x.value[0])); if (++n === 3) throw new Error("NOT_ENOUGH_REPLICAS"); }, { timeoutMs: 1000, batchBytes: 1000 });
-  const recs = big(10, 300);
-  await assert.rejects(send(recs), (err) => err instanceof SendError && err.stored === 4 && !err.tooLarge);
-  assert.equal(sent.length, 3, "a chunk after the failed one was sent");
-  n = 0;
-  const pub = publisher({ send: kafkaSender(async (r) => { sent.push(r.map((x) => x.value[0])); if (++n === 2) throw new Error("NOT_ENOUGH_REPLICAS"); }, { timeoutMs: 1000, batchBytes: 1000 }) }, { retries: 1, backoffMs: 1 }, { sleep: noSleep });
-  sent.length = 0;
-  await pub(recs, "webhook");
-  // attempt 1: chunk 0 stored, chunk 1 fails; attempt 2 resumes at record 2.
-  assert.deepEqual(sent.flat(), [...[0, 1], ...[2, 3], ...[2, 3, 4, 5, 6, 7, 8, 9]].map((i) => recs[i].value[0]));
-});
-
-test("Kafka: PUBLISH_TIMEOUT_MS reached mid-request → stored = the confirmed prefix; that attempt sends nothing more", async () => {
-  const sent = [];
-  const send = kafkaSender(async (r) => { sent.push(r.length); await tick(40); }, { timeoutMs: 100, batchBytes: 1000 });
-  const t0 = Date.now();
-  await assert.rejects(send(big(10, 300)), (err) => err instanceof SendError && err.stored === 4 && /PUBLISH_TIMEOUT_MS/.test(err.message));
-  assert.ok(Date.now() - t0 < 1000, "the caller was not answered at the deadline");
-  await tick(100);
-  assert.equal(sent.length, 3, "a chunk was sent after the deadline");
-});
-
-test("Kafka: one record too large in the middle → too large with its index, the chunks before it stored, nothing after it sent", async () => {
-  const recs = [...big(4, 300), record(Buffer.alloc(5000, 90)), ...big(4, 300)];
-  const sent = [];
-  const send = kafkaSender(async (r) => { sent.push(r.length); if (r.some((x) => x.value.length > 1000)) throw TL(); }, { timeoutMs: 1000, batchBytes: 1000 });
-  await assert.rejects(send(recs), (err) => err.tooLarge && err.rejected.join() === "4" && err.stored === 4);
-  assert.deepEqual(sent, [2, 2, 1]);
-});
-
-test("Kafka: a chunk of several records refused as too large is halved (broker limit below KAFKA_BATCH_BYTES), logged once", async () => {
-  const logs = [];
-  const sent = [];
-  const send = kafkaSender(async (r) => { sent.push(r.length); if (r.length > 2) throw TL(); }, { timeoutMs: 1000, batchBytes: 100000, log: (m) => logs.push(m) });
-  await send(big(8, 100));
-  await send(big(8, 100));
-  assert.deepEqual(sent.slice(0, 7), [8, 4, 2, 2, 4, 2, 2]);
-  assert.equal(logs.length, 1);
-  assert.match(logs[0], /KAFKA_BATCH_BYTES \(100000\) is above the broker's limit/);
-});
-
-test("Kafka: requests are independent: one slow request does not fail 31 others", async () => {
-  let fails = 0;
-  let oks = 0;
-  const send = kafkaSender(async (r) => { if (r[0].value.toString() === "slow") await tick(300); }, { timeoutMs: 100, batchBytes: 1000, onFail: () => fails++, onOk: () => oks++ });
-  const slow = send([record(Buffer.from("slow"))]);
-  const others = await Promise.allSettled(Array.from({ length: 31 }, (_, i) => send([record(Buffer.from(`r${i}`))])));
-  assert.equal(others.filter((x) => x.status === "fulfilled").length, 31);
-  await assert.rejects(slow, /PUBLISH_TIMEOUT_MS/);
-  assert.equal(fails, 1);
-  assert.equal(oks, 31);
-});
-
-test("Kafka: broker errors become SendError; only MESSAGE_TOO_LARGE is too large", async () => {
-  const send = kafkaSender(async () => { throw Object.assign(new Error("x"), { type: "RECORD_LIST_TOO_LARGE" }); }, { timeoutMs: 100, batchBytes: 1000 });
-  await assert.rejects(send([record(Buffer.from("a"))]), (err) => err instanceof SendError && err.tooLarge === false);
 });

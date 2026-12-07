@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { loadConfig } from "../src/config.js";
 import { Poller, retryAfterMs, responseRecords } from "../src/poll.js";
-import { PublishError } from "../src/publish.js";
+import { PublishError, publisher } from "../src/publish.js";
+import { kafkaSender } from "../src/publish-kafka.js";
 import { Metrics } from "../src/metrics.js";
 import { pollDedupId } from "../src/dedup.js";
 
@@ -136,16 +137,33 @@ test("a record too large for the broker is dropped with a log line and a metric;
   assert.deepEqual(stored, ['{"a":0}', '{"a":1}', '{"a":3}', '{"a":4}'], "polling stopped after the drop");
 });
 
-test("Kafka-like refusal (the others stored): nothing is published again in the same tick", async () => {
+test("Kafka-like refusal (the records before the too-large one stored): nothing is published twice in one tick", async () => {
   const stored = [];
+  const calls = [];
   const s = setup({ ID_FIELD: "id" }, { answers: [{ body: '[{"id":"a"},{"id":"b","p":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"id":"c"}]' }] });
   s.poller.publish = async (records) => {
-    const rejected = records.flatMap((r, i) => (r.value.length > 20 ? [i] : []));
-    stored.push(...records.filter((_, i) => !rejected.includes(i)).map((r) => r.value.toString()));
-    if (rejected.length) throw new PublishError("too large", { tooLarge: true, rejected, storedAll: true, stored: records.length - rejected.length });
+    calls.push(records.map((r) => JSON.parse(r.value).id).join());
+    const bad = records.findIndex((r) => r.value.length > 20);
+    const upTo = bad === -1 ? records.length : bad;
+    stored.push(...records.slice(0, upTo).map((r) => r.value.toString()));
+    if (bad !== -1) throw new PublishError("too large", { tooLarge: true, rejected: [bad], stored: bad });
   };
-  await s.poller.tick();
+  assert.equal((await s.poller.tick()).outcome, "ok");
   assert.deepEqual(stored, ['{"id":"a"}', '{"id":"c"}']);
+  assert.deepEqual(calls, ["a,b,c", "c"]);
+});
+
+test("many too-large records in a large response: the work stays linear", async () => {
+  const n = 20000;
+  const body = "[" + Array.from({ length: n }, (_, i) => (i % 10 === 0 ? `{"i":${i},"p":"${"x".repeat(30)}"}` : `{"i":${i}}`)).join(",") + "]";
+  const s = setup({ POLL_SLICE_RECORDS: "1000000" }, { answers: [{ body }] });
+  let stored = 0;
+  s.poller.publish = natsLike({ push: (...r) => (stored += r.length) });
+  const t0 = performance.now();
+  assert.equal((await s.poller.tick()).outcome, "ok");
+  const ms = performance.now() - t0;
+  assert.equal(stored, n - n / 10);
+  assert.ok(ms < 3000, `${Math.round(ms)} ms for ${n / 10} refused records`);
 });
 
 test("POLL_EMIT=changed: a dropped record is remembered, so the same content is not refused, split and logged every poll", async () => {
@@ -336,4 +354,18 @@ test("resuming after a failure in the middle of a large response is linear", asy
   const ms = performance.now() - failedAt;
   assert.equal(s.poller.held(), n / 2);
   assert.ok(ms < 100, `the bookkeeping after the failure took ${Math.round(ms)} ms`);
+});
+
+test("shutdown cuts a poll publish in the middle of a chunk: the loop ends at once, the rest is held", async () => {
+  const body = "[" + Array.from({ length: 50 }, (_, i) => `{"i":${i}}`).join(",") + "]";
+  const s = setup({}, { answers: [{ body }] });
+  const hard = new AbortController();
+  const stopping = new AbortController();
+  let chunksSent = 0;
+  const send = kafkaSender(async () => { if (++chunksSent === 2) { stopping.abort(); hard.abort(); } await new Promise((r) => setTimeout(r, chunksSent === 2 ? 10000 : 0)); }, { timeoutMs: 60000, batchBytes: 500 });
+  s.poller.publish = publisher({ send }, { retries: 3, backoffMs: 1 }, {});
+  const t0 = Date.now();
+  await s.poller.run(stopping.signal, hard.signal);
+  assert.ok(Date.now() - t0 < 1000, `the loop took ${Date.now() - t0} ms to stop`);
+  assert.ok(s.poller.held() > 0 && s.poller.held() < 50);
 });

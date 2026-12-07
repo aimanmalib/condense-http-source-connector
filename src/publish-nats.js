@@ -78,7 +78,7 @@ const TOO_LARGE = (err) => /max_payload/i.test(err?.message || "") || err?.code 
 // `deadline` (ms since epoch) bounds the whole call (PUBLISH_TIMEOUT_MS for the request, not per window). On a failure,
 // SendError.stored = the records before the first one that failed, all of which the stream confirmed. `headers` = the
 // client's header factory; `limits` = {maxPayload, maxMsgSize} (<= 0: no limit).
-export async function publishRecords(js, headers, records, nats, { deadline = Infinity, limits = {} } = {}) {
+export async function publishRecords(js, headers, records, nats, { deadline = Infinity, limits = {}, signal } = {}) {
   const messages = records.map((r) => message(headers, r, nats));
   const sizes = messages.map((h, i) => h.encode().length + records[i].value.length);
   const overPayload = (n) => limits.maxPayload > 0 && n > limits.maxPayload;
@@ -91,9 +91,12 @@ export async function publishRecords(js, headers, records, nats, { deadline = In
   }
   let duplicates = 0;
   for (let i = 0; i < records.length; i += WINDOW) {
+    if (signal?.aborted) throw new SendError("stopping", i);
     const left = deadline - Date.now();
     if (left <= 0) throw new SendError(`NATS: no PubAck within PUBLISH_TIMEOUT_MS for the request`, i);
-    const results = await Promise.allSettled(
+    let onAbort;
+    const stopped = new Promise((resolve) => signal?.addEventListener("abort", (onAbort = () => resolve(null)), { once: true }));
+    const window = Promise.allSettled(
       records.slice(i, i + WINDOW).map((r, j) =>
         js.publish(subjectOf(nats.subject, r.key), r.value, {
           headers: messages[i + j],
@@ -103,6 +106,10 @@ export async function publishRecords(js, headers, records, nats, { deadline = In
         }),
       ),
     );
+    // Shutdown does not wait for a window in flight; what it stores is not counted.
+    const results = await Promise.race([window, stopped]);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+    if (!results) throw new SendError("stopping", i);
     const bad = results.findIndex((r) => r.status === "rejected");
     duplicates += results.filter((r) => r.status === "fulfilled" && r.value.duplicate).length;
     if (bad !== -1) {
@@ -119,19 +126,28 @@ export async function publishRecords(js, headers, records, nats, { deadline = In
 
 // The driver's send: while the connection is down the client would buffer a publish and send it after a reconnect,
 // possibly long after the request was answered 503; refusing at once avoids adding to that. `timeoutMs` is the deadline
-// of the whole call. When the size check refuses a record only because of the stream's max_msg_size, the stream is read
-// again (`refresh`) and the check repeated once, so a limit an operator just raised does not give stale refusals.
-export const natsSender = (js, headers, nats, isUp, limits = () => ({}), timeoutMs = Infinity, refresh = null) => async (records) => {
-  if (!isUp()) throw new SendError("NATS connection is down", 0);
-  const deadline = Date.now() + timeoutMs;
-  try {
-    return await publishRecords(js, headers, records, nats, { deadline, limits: limits() });
-  } catch (err) {
-    if (!err.byStream || !refresh) throw err;
-    await refresh();
-    return publishRecords(js, headers, records, nats, { deadline, limits: limits() });
-  }
-};
+// of the whole call; `signal` (shutdown) stops it between windows and during one. When the size check refuses a record
+// only because of the stream's max_msg_size, the stream is read again (`refresh`) and the check repeated once, so a
+// limit an operator just raised does not give stale refusals. The read is bounded by the time left to the deadline, and
+// happens at most once a second per process, so senders cannot make the connector call the JetStream API per request.
+export function natsSender(js, headers, nats, isUp, limits = () => ({}), timeoutMs = Infinity, refresh = null) {
+  let lastRefresh = -Infinity;
+  return async function send(records, signal) {
+    if (!isUp()) throw new SendError("NATS connection is down", 0);
+    const deadline = Date.now() + timeoutMs;
+    try {
+      return await publishRecords(js, headers, records, nats, { deadline, limits: limits(), signal });
+    } catch (err) {
+      if (!err.byStream || !refresh || Date.now() - lastRefresh < 1000) throw err;
+      lastRefresh = Date.now();
+      let timer;
+      const late = new Promise((resolve) => (timer = setTimeout(resolve, Math.max(0, deadline - Date.now()))));
+      await Promise.race([refresh(), late]);
+      clearTimeout(timer);
+      return publishRecords(js, headers, records, nats, { deadline, limits: limits(), signal });
+    }
+  };
+}
 
 // Errors that waiting will not fix: they need a person (credentials, permissions).
 const permanent = (err) => /authorization|authentication|permission|invalid (jwt|nkey|credentials)|user authentication/i.test(`${err?.name} ${err?.message}`);

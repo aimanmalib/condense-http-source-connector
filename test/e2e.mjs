@@ -4,7 +4,7 @@
 //   SINK_DIR=<checkout of condense-http-sink-connector with node_modules> node test/e2e.mjs
 // Steps 2, 6 and 12 stop and start the NATS container (NATS_CONTAINER, default nats-e2e), step 14 the Kafka one
 // (KAFKA_CONTAINER, default kafka-e2e); step 15 needs E2E_IPTABLES=1 and passwordless sudo iptables. Steps 9-15 are in
-// test/e2e-more.mjs, 16-20 in test/e2e-limits.mjs. E2E_STEPS=1,2 runs some steps.
+// test/e2e-more.mjs, 16-24 in test/e2e-limits.mjs. E2E_STEPS=1,2 runs some steps.
 // Every step prints one "N ok: ..." line with what it measured; any deviation exits non-zero.
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -25,7 +25,7 @@ const pass = process.env.NATS_E2E_PASS || "e2e-pass";
 const container = process.env.NATS_CONTAINER || "nats-e2e";
 const brokers = process.env.KAFKA_BROKERS || "127.0.0.1:9092";
 const saslBrokers = process.env.KAFKA_SASL_BROKERS || "127.0.0.1:9094";
-const steps = (process.env.E2E_STEPS || Array.from({ length: 22 }, (_, i) => i + 1).join(",")).split(",").map(Number);
+const steps = (process.env.E2E_STEPS || Array.from({ length: 24 }, (_, i) => i + 1).join(",")).split(",").map(Number);
 const run = Date.now();
 const TOKEN = ["e2e", "tok", String(run)].join("-"); // built at run time: not a secret, and not mistaken for one
 const SECRET = ["e2e", "hmac", String(run)].join("-");
@@ -45,9 +45,9 @@ async function stream(step, extraSubjects = [], extra = {}) {
   return { name, subject, windowS: info.config.duplicate_window / 1e9, t0: Date.now() };
 }
 const within = (s) => `(duplicate window ${s.windowS} s; step took ${Math.round((Date.now() - s.t0) / 1000)} s)`;
-async function topic(step, partitions = 1) {
+async function topic(step, partitions = 1, configEntries = []) {
   const name = `e2e-${run}-${step}`;
-  await admin.createTopics({ topics: [{ topic: name, numPartitions: partitions }], waitForLeaders: true });
+  await admin.createTopics({ topics: [{ topic: name, numPartitions: partitions, configEntries }], waitForLeaders: true });
   return name;
 }
 const auth = { authorization: `Bearer ${TOKEN}` };

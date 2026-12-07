@@ -105,7 +105,10 @@ test("time and size settings have upper bounds, so no timer can overflow", () =>
   refused({ ...nats, PUBLISH_RETRIES: "40" }, /longest wait between retries/);
   refused({ ...nats, PUBLISH_RETRIES: "14", PUBLISH_BACKOFF_MS: "500" }, /longest wait between retries/);
   assert.equal(loadConfig({ ...nats, PUBLISH_RETRIES: "13", PUBLISH_BACKOFF_MS: "500" }).publish.retries, 13);
-  refused({ ...poll, POLL_INTERVAL: "2h" }, /POLL_INTERVAL must be at most 60 min/);
+  refused({ ...poll, POLL_INTERVAL: "25h" }, /POLL_INTERVAL must be at most 24 h/);
+  refused({ ...poll, POLL_MAX_BACKOFF: "25h" }, /POLL_MAX_BACKOFF must be at most 24 h/);
+  assert.equal(loadConfig({ ...poll, POLL_INTERVAL: "6h" }).poll.intervalMs, 21600000, "POLL_INTERVAL=6h alone is refused");
+  assert.equal(loadConfig({ ...poll, POLL_INTERVAL: "6h" }).poll.maxBackoffMs, 21600000, "the effective maximum backoff is the larger of the two");
   refused({ ...poll, HTTP_TIMEOUT_MS: "3600001" }, /HTTP_TIMEOUT_MS/);
   refused({ ...poll, POLL_SLICE_RECORDS: "0" }, /POLL_SLICE_RECORDS/);
   refused({ ...kafka, KAFKA_BATCH_BYTES: "100" }, /KAFKA_BATCH_BYTES/);
@@ -190,7 +193,6 @@ test("poll settings", () => {
   refused({ ...poll, POLL_URL: "https://u:p@x" }, /user name or password/);
   refused({ ...poll, POLL_INTERVAL: "500ms" }, /POLL_INTERVAL must be at least 1000/);
   refused({ ...poll, POLL_INTERVAL: "fast" }, /POLL_INTERVAL/);
-  refused({ ...poll, POLL_INTERVAL: "10m" }, /POLL_MAX_BACKOFF must be at least POLL_INTERVAL/);
   refused({ ...poll, POLL_BODY: "{}" }, /POLL_BODY.*not POST/);
   assert.equal(loadConfig({ ...poll, POLL_METHOD: "post", POLL_BODY: "{}" }).poll.body, "{}");
   refused({ ...poll, POLL_METHOD: "PUT" }, /POLL_METHOD/);

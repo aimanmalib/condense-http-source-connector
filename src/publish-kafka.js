@@ -48,16 +48,22 @@ export function chunks(records, maxBytes) {
 }
 
 const TIMEOUT = Symbol("timeout");
+const STOPPED = Symbol("stopped");
 
-// The driver's send for one request. `produce(records)` sends one chunk. A chunk refused as too large is halved when it
-// holds several records (the broker's limit is below KAFKA_BATCH_BYTES; logged once), and is the request's too-large
-// record when it holds one: 422 with its index, the chunks before it stored, nothing after it sent. `onFail` / `onOk`
-// report a chunk that failed or timed out / was stored (for /readyz).
+// The driver's send for one request. `produce(records, ackTimeoutMs)` sends one chunk; the ack timeout is the time left
+// to the request's deadline, less 500 ms so the broker's own reason arrives first.
+// A chunk of several records refused as too large means the broker's limit is below the batch size in use: the size
+// is halved (never below the largest record of that chunk) for this and every later request, logged with the new value,
+// and the rest of the request is cut again. Kafka appends per partition, so such a refused chunk may already be stored
+// on some partitions; its records are sent again (copies inside a plain 200). A chunk of one record refused as too large
+// is the request's too-large record: 422 with its index; the chunks before it are stored, and records that shared its
+// last refused chunk may be stored too. `onFail` / `onOk` report a chunk that failed or timed out / was stored (/readyz).
+// `signal` (shutdown) stops the request between chunks and during one.
 export function kafkaSender(produce, { timeoutMs, batchBytes, log = () => {}, onFail = () => {}, onOk = () => {} }) {
-  let warned = false;
+  let limit = batchBytes;
   return async function send(records, signal) {
     const deadline = Date.now() + timeoutMs;
-    const todo = chunks(records, batchBytes);
+    let todo = chunks(records, limit);
     let stored = 0;
     while (todo.length) {
       const [a, b] = todo.shift();
@@ -65,10 +71,16 @@ export function kafkaSender(produce, { timeoutMs, batchBytes, log = () => {}, on
       const left = deadline - Date.now();
       if (left <= 0) throw new SendError(`Kafka: PUBLISH_TIMEOUT_MS (${timeoutMs} ms) reached with ${stored} of ${records.length} records stored`, stored);
       let timer;
+      let onAbort;
       try {
         const late = new Promise((resolve) => (timer = setTimeout(() => resolve(TIMEOUT), left)));
+        const stop = new Promise((resolve) => signal?.addEventListener("abort", (onAbort = () => resolve(STOPPED)), { once: true }));
+        const sending = produce(records.slice(a, b), Math.max(100, left - 500));
+        sending.catch(() => undefined); // a chunk answered after the deadline or shutdown changes nothing
         // A chunk still running at the deadline may yet be stored; the retry sends it again (a marked copy).
-        if ((await Promise.race([produce(records.slice(a, b)), late])) === TIMEOUT) {
+        const outcome = await Promise.race([sending, late, stop]);
+        if (outcome === STOPPED) throw new SendError("stopping", stored);
+        if (outcome === TIMEOUT) {
           onFail();
           throw new SendError(`Kafka: no answer within PUBLISH_TIMEOUT_MS (${timeoutMs} ms); ${stored} of ${records.length} records stored`, stored);
         }
@@ -80,15 +92,17 @@ export function kafkaSender(produce, { timeoutMs, batchBytes, log = () => {}, on
           throw new SendError(`Kafka: ${why}`, stored);
         }
         if (b - a === 1) throw new SendError(`Kafka: record ${a} larger than the broker accepts (MESSAGE_TOO_LARGE)`, stored, { tooLarge: true, rejected: [a] });
-        if (!warned) {
-          warned = true;
-          log(`Kafka refused a ${b - a}-record batch as too large: KAFKA_BATCH_BYTES (${batchBytes}) is above the broker's limit (message.max.bytes); sending smaller batches`);
+        const part = records.slice(a, b);
+        const lowered = Math.max(Math.floor((CHUNK_OVERHEAD + part.reduce((t, r) => t + estimateBytes(r), 0)) / 2), CHUNK_OVERHEAD + Math.max(...part.map(estimateBytes)));
+        if (lowered < limit) {
+          limit = lowered;
+          log(`Kafka refused a ${b - a}-record batch as too large: the broker's limit (message.max.bytes) is below KAFKA_BATCH_BYTES (${batchBytes}); sending batches of at most ${limit} estimated bytes from now on`);
         }
-        const mid = a + ((b - a) >> 1);
-        todo.unshift([a, mid], [mid, b]);
+        todo = chunks(records.slice(a), limit).map(([x, y]) => [x + a, y + a]);
         continue;
       } finally {
         clearTimeout(timer);
+        if (onAbort) signal.removeEventListener("abort", onAbort);
       }
       stored = b;
       onOk();
@@ -153,10 +167,10 @@ export async function kafkaDriver({ cfg, log, metrics, signal }) {
   log(`publishing to Kafka topic ${kafka.topic} at ${kafka.brokers.join(", ")}`);
 
   const send = kafkaSender(
-    async (records) => {
+    async (records, ackTimeoutMs) => {
       metrics.kafkaSends++;
-      // The broker's own ack timeout is shorter than the client's request timeout, so its reason arrives first.
-      await producer.send({ topic: kafka.topic, acks: -1, timeout: publish.timeoutMs - 500, messages: records.map(kafkaMessage) });
+      // The broker's own ack timeout is shorter than the time left, so its reason arrives first.
+      await producer.send({ topic: kafka.topic, acks: -1, timeout: ackTimeoutMs, messages: records.map(kafkaMessage) });
     },
     { timeoutMs: publish.timeoutMs, batchBytes: kafka.batchBytes, log, onFail: () => setUp(false), onOk: () => setUp(true) },
   );

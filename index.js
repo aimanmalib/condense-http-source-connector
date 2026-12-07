@@ -51,7 +51,9 @@ async function shutdown(signal) {
     await Promise.race([polling, new Promise((r) => setTimeout(r, cfg.shutdownGraceMs))]);
   }
   hard.abort();
-  await polling?.catch(() => undefined);
+  // The poll in progress is cut by `hard` (both drivers stop between chunks or windows and during one); waiting for it
+  // is still bounded, by what is left of the grace (at least 1 s).
+  if (polling) await Promise.race([polling.catch(() => undefined), new Promise((r) => setTimeout(r, Math.max(1000, deadline - Date.now())).unref())]);
   const held = poller?.held() ?? 0;
   if (held) log(`${held} polled record(s) the broker had not taken are dropped: they were held in memory only`);
   server.close();

@@ -29,6 +29,7 @@ function oneOf(env, name, allowed, fallback) {
 
 // Upper bound of every time setting: Node's timers overflow (and fire at once) beyond 2^31 - 1 ms, about 24.8 days.
 const HOUR_MS = 3600000;
+const DAY_MS = 24 * HOUR_MS;
 
 // Go-style durations, as the Condense NATS connectors take them: 500ms, 2s, 1m, 1h. A bare number is seconds.
 function duration(env, name, fallbackMs, minMs = 0, maxMs = HOUR_MS) {
@@ -38,7 +39,7 @@ function duration(env, name, fallbackMs, minMs = 0, maxMs = HOUR_MS) {
   if (!m) throw new ConfigError(`${name} must be a duration such as 500ms, 2s or 1m, got "${raw}"`);
   const ms = Math.round(Number(m[1]) * { ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] || "s"]);
   if (ms < minMs) throw new ConfigError(`${name} must be at least ${minMs} ms, got "${raw}"`);
-  if (ms > maxMs) throw new ConfigError(`${name} must be at most ${maxMs / 60000} min, got "${raw}"`);
+  if (ms > maxMs) throw new ConfigError(`${name} must be at most ${maxMs >= HOUR_MS ? `${maxMs / HOUR_MS} h` : `${maxMs / 60000} min`}, got "${raw}"`);
   return ms;
 }
 
@@ -293,9 +294,10 @@ function poll(env, version) {
   if (env.POLL_BODY && method !== "POST") throw new ConfigError("POLL_BODY is set but POLL_METHOD is not POST");
   const idField = dotPath(env, "ID_FIELD");
   if ((env.POLL_EMIT || "").trim() && !idField) throw new ConfigError("POLL_EMIT needs ID_FIELD: without an id every record of every poll is published");
-  const intervalMs = duration(env, "POLL_INTERVAL", 30000, 1000);
-  const maxBackoffMs = duration(env, "POLL_MAX_BACKOFF", 300000, 1000);
-  if (maxBackoffMs < intervalMs) throw new ConfigError("POLL_MAX_BACKOFF must be at least POLL_INTERVAL");
+  // Up to a day (a timer still holds that). The wait after failures never exceeds the larger of the two, so a long
+  // POLL_INTERVAL is not cut short by the default POLL_MAX_BACKOFF.
+  const intervalMs = duration(env, "POLL_INTERVAL", 30000, 1000, DAY_MS);
+  const maxBackoffMs = Math.max(intervalMs, duration(env, "POLL_MAX_BACKOFF", 300000, 1000, DAY_MS));
   const headers = pollHeaders(env.POLL_HEADERS);
   const userAgent = (env.HTTP_USER_AGENT || "").trim() || `condense-http-source/${version}`;
   if (!FIELD_VALUE.test(userAgent)) throw new ConfigError("HTTP_USER_AGENT is not a valid header value");

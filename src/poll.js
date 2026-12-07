@@ -178,35 +178,35 @@ export class Poller {
   // Publishes `batch.items` in slices of POLL_SLICE_RECORDS, each its own publish (own deadline and retries) and
   // remembered as soon as it is stored. Resolves true when every item was stored or dropped (too large for the broker),
   // false when the broker failed: `batch.items` then holds exactly the items not yet stored, in order. A dropped item is
-  // remembered too (POLL_EMIT=changed), so the same content is not refused every poll. Linear in the number of items.
+  // remembered too (POLL_EMIT=changed), so the same content is not refused every poll. Each item is looked at a bounded
+  // number of times: a slice that holds refused records is sent again without them, never rebuilt from the whole list.
   async #deliver(batch, signal) {
-    let items = batch.items;
+    const items = batch.items;
     let i = 0; // items[0..i) are stored or dropped
-    while (i < items.length) {
-      const end = Math.min(items.length, i + this.cfg.sliceRecords);
-      const part = items.slice(i, end);
+    let part = null; // the slice in hand: items not yet stored, in order
+    while (i < items.length || part?.length) {
+      if (!part?.length) {
+        part = items.slice(i, Math.min(items.length, i + this.cfg.sliceRecords));
+        i += part.length;
+      }
       try {
         await this.publish(part.map((x) => x.record), "poll", signal);
         this.#remember(part);
-        i = end;
-        continue;
+        part = null;
       } catch (err) {
         if (!(err instanceof PublishError)) throw err;
         const bad = new Set(err.tooLarge ? err.rejected : []);
-        const rest = [];
-        part.forEach((item, k) => {
-          if (bad.has(k)) {
-            this.#remember([item]);
-            this.metrics.dropped("too_large");
-            this.log(`dropped a polled record larger than the broker accepts${item.id === null ? "" : ` (id ${JSON.stringify(item.id.slice(0, 64))})`}`);
-          } else if (err.storedAll || k < err.stored) this.#remember([item]);
-          else rest.push(item);
-        });
-        items = rest.concat(items.slice(end));
-        i = 0;
+        this.#remember(part.slice(0, err.stored));
+        for (const k of bad) {
+          const item = part[k];
+          this.#remember([item]);
+          this.metrics.dropped("too_large");
+          this.log(`dropped a polled record larger than the broker accepts${item.id === null ? "" : ` (id ${JSON.stringify(item.id.slice(0, 64))})`}`);
+        }
+        part = part.filter((_, k) => k >= err.stored && !bad.has(k));
         // A failure, or a refusal that names no record: what is not stored is held for the next tick.
         if (!bad.size) {
-          batch.items = items;
+          batch.items = part.concat(items.slice(i));
           return false;
         }
       }

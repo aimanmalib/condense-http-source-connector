@@ -1,4 +1,4 @@
-# Specification — condense-http-source-connector 0.1.0
+# Specification: condense-http-source-connector 0.1.0
 
 HTTP → NATS JetStream or Apache Kafka. The counterpart of
 [condense-http-sink-connector](https://github.com/aimanmalib/condense-http-sink-connector). This file is the contract the
@@ -47,9 +47,14 @@ Same names and values as the Condense NATS connectors (`condense-io/nats-kafka-s
 Condense Scania connector uses), `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_SASL_MECHANISM` (`scram-sha-512` default,
 `scram-sha-256`, `plain`), `KAFKA_SSL`, `KAFKA_CLIENT_ID`. Producer: `acks=-1`, not idempotent (Deviations 2), no
 kafkajs retries. Each request sends its own records in consecutive chunks of at most `KAFKA_BATCH_BYTES` estimated bytes
-(default 900000), one after another, in order; requests run side by side. A chunk refused as too large
-(`MESSAGE_TOO_LARGE`) is halved when it holds several records; when it holds one, that record is too large (§2: 422),
-the chunks before it stored, nothing after it sent. The answer of every chunk is waited for. The record key is the `KEY_FIELD` value (as text) or null. The topic must exist;
+(default 900000), one after another, in order; requests run side by side. A chunk of several records refused as too
+large (`MESSAGE_TOO_LARGE`) lowers the batch size for this and later requests (halved, never below the chunk's largest
+record; each new value logged once) and the rest of the request is cut again. A chunk of one record refused as too
+large is the request's too-large record (§2: 422); the chunks before it are stored and nothing after it is sent. Kafka
+appends per partition, so a chunk that failed, timed out or was refused may already be stored on some partitions and
+its records are sent again: copies are possible after a 503, inside a 200 that needed a retry or a lowering, and, in
+the 422 case, for records after the too-large one that shared its last refused chunk. The answer of every chunk is
+waited for; its broker ack timeout is the time left to the request's deadline less 500 ms (at least 100 ms). The record key is the `KEY_FIELD` value (as text) or null. The topic must exist;
 at start the connector waits for it (up to `STARTUP_TIMEOUT_S`, default 600) and stops at once on an authorization error.
 Kafka has no stream-side dedup: each record carries the headers of §4 so a consumer can drop copies.
 
@@ -89,7 +94,7 @@ An HTTP server on `PORT` (default 8080), all interfaces.
   `REQUEST_TIMEOUT_MS` (default 10000) → 408. An empty body, or zero records → 400.
 - **Answer.** 200 `{"accepted":<n>}` only after the broker stored all n records. A record the broker will never take
   (too large) → 422 naming its index (NATS: nothing of the request published when the size check refused it; Kafka:
-  the chunks before it stored). Broker down,
+  the chunks before it stored, and possibly records that shared its last refused chunk). Broker down,
   publish failed or timed out → 503 with `Retry-After: 5` and nothing promised (some records of the request may already
   be stored; the sender's retry with the same idempotency key lands on them on NATS, §4). Shutting down → 503.
 - **Record headers** added by the connector: `Http-Source` (`webhook`), `Http-Received-At` (RFC 3339), `Http-Content-Type`
@@ -98,7 +103,7 @@ An HTTP server on `PORT` (default 8080), all interfaces.
 
 ## 3. `MODE=poll`
 
-Calls `POLL_URL` every `POLL_INTERVAL` (Go-style duration, default `30s`, minimum `1s`) and publishes what it returns.
+Calls `POLL_URL` every `POLL_INTERVAL` (Go-style duration, default `30s`, from `1s` to `24h`) and publishes what it returns.
 
 - Request: `POLL_METHOD` (`GET` default, or `POST` with `POLL_BODY`), `POLL_HEADERS` (JSON object), `HTTP_TIMEOUT_MS`
   (default 10000), `HTTP_USER_AGENT` (default `condense-http-source/<version>`), OAuth 2.0 client credentials with the
@@ -118,7 +123,8 @@ Calls `POLL_URL` every `POLL_INTERVAL` (Go-style duration, default `30s`, minimu
   and retries. A record is remembered as published only after its slice was stored. When a slice fails, exactly the
   records of the response not yet stored are held and published first on the next tick, before the API is called
   again; ticks never overlap (a slow poll delays the next one, it does not run beside it).
-- Failures of the API (no answer, 5xx, 429) back off: the interval doubles up to `POLL_MAX_BACKOFF` (default `5m`),
+- Failures of the API (no answer, 5xx, 429) back off: the interval doubles up to `POLL_MAX_BACKOFF` (default `5m`, at
+  most `24h`; when `POLL_INTERVAL` is longer, the interval is the longest wait),
   honouring `Retry-After`, and returns to `POLL_INTERVAL` after the first success. 401/403 are logged with the hint to
   fix the credentials and keep being retried at the backed-off pace (a token may be rotated in place).
 - Record headers: `Http-Source` (`poll`), `Http-Received-At`, `Http-Url` (origin + path, no query string: it can carry a
@@ -175,7 +181,7 @@ End to end against a real NATS server and a real Kafka broker (run in the `berat
 
 ## Deviations (0.1.0 as built)
 
-Real departures from the contract as first written, with the reason. Text above that was simply outdated (defaults,
+Real departures from the contract as first written, with the reason. Text above that was only outdated (defaults,
 metrics, the both-brokers rule) has been corrected in place.
 
 1. **Settings added**: `PUBLISH_BACKOFF_MS`, `PUBLISH_TIMEOUT_MS`, `POLL_MAX_BYTES` (a poll response is otherwise
@@ -200,8 +206,9 @@ metrics, the both-brokers rule) has been corrected in place.
    a slow sender hold a slot three times longer). `MAX_CONNECTIONS` defaults to 0 (no cap): a cap counts idle sockets,
    which Node keeps until `headersTimeout`, so a few hundred idle sockets would lock every sender out.
 6. **422 for a record larger than the broker accepts** (first written: 503), not retried; the sink treats 422 as a bad
-   record and retries 413 and 503 for ever. On Kafka the other records of the request are stored (no size pre-check is
-   possible there).
+   record and retries 413 and 503 for ever. On Kafka, which allows no size check before sending, the chunks before the
+   too-large record are stored and nothing after its chunk is sent; records that shared its last refused chunk may
+   already be stored on some partitions.
 7. **Publish defaults** `PUBLISH_RETRIES=1` (first written: 3), `PUBLISH_BACKOFF_MS=500`, `PUBLISH_TIMEOUT_MS=4000`, so
    the worst-case answer, 2 x 4000 + 500 = 8.5 s, stays under the sink's 10 s HTTP timeout.
 8. **ndjson**: only lines that are empty or hold spaces, tabs and CRs are skipped (first written: "non-empty line").

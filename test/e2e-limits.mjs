@@ -8,10 +8,16 @@
 //   20 200 concurrent one-record requests to Kafka → all 200
 //   21 32 concurrent 1 MiB bodies to Kafka → all 200, every record there
 //   22 poll of a 5 MB response (50,000 records) to Kafka in slices of 1000 → every record once, the API polled again
+//   23 Kafka topic with max.message.bytes 200000: a 1 MiB body is stored completely (the batch size is lowered and
+//      logged), a later body causes no new lowering, one 300 kB record → 422 naming its index
+//   24 NATS: the stream's max_msg_size raised while the connector runs → the next request with a record between the
+//      old and the new limit gets 200
 import assert from "node:assert/strict";
 import net from "node:net";
 import { spawn } from "node:child_process";
 import { sign } from "../src/sign.js";
+import { buildRecords } from "../src/webhook.js";
+import { chunks } from "../src/publish-kafka.js";
 import { connector, post, until, sleep, streamMessages, streamCount, topicMessages, freePort } from "./e2e-lib.mjs";
 
 const metric = async (port, name) => Number(new RegExp(`${name} (\\d+)`).exec(await (await fetch(`http://127.0.0.1:${port}/metrics`)).text())?.[1]);
@@ -38,11 +44,14 @@ export async function limitSteps(ctx) {
     assert.equal(a.status, 200, `16: a 1 MiB body answered ${a.status}: ${a.body}`);
     const got = await topicMessages(kafka, t, lines.length, { ms: 120000 });
     const seqs = new Set(got.map((m) => JSON.parse(m.value.toString()).seq));
-    assert.ok(sends > 1, `16: ${sends} produce call(s): the body was not sent in chunks`);
+    // The same records the connector built, cut the way the connector cuts them: that many produce calls, no more.
+    const expected = chunks(buildRecords({ forwardHeaders: [] }, ["vehicleId"], { headers: nd }, lines.map((l) => Buffer.from(l)), `big-${run}`, new Date()), 900000).length;
+    assert.equal(sends, expected, `16: ${sends} produce calls, chunks() gives ${expected}`);
+    assert.equal(got.length, lines.length, `16: ${got.length - lines.length} copies`);
     const partitions = new Set(got.map((m) => m.partition)).size;
     assert.ok(partitions >= 2, `16: the records reached ${partitions} partition(s) of 3`);
     assert.equal(seqs.size, lines.length, `16: ${lines.length - seqs.size} record(s) missing`);
-    console.log(`16 ok: a ${body.length}-byte ndjson body (${lines.length} records) to Kafka with the default message.max.bytes → 200 in ${Math.round(a.ms)} ms; ${got.length} records in the topic, all ${lines.length} there, on ${partitions} partitions; ${sends} produce calls (chunks of KAFKA_BATCH_BYTES)`);
+    console.log(`16 ok: a ${body.length}-byte ndjson body (${lines.length} records) to Kafka with the default message.max.bytes → 200 in ${Math.round(a.ms)} ms; ${got.length} records in the topic, all ${lines.length} there, on ${partitions} partitions, no copies; ${sends} produce calls, as chunks() of KAFKA_BATCH_BYTES predicts`);
   }
 
   if (steps.includes(17)) {
@@ -137,6 +146,7 @@ export async function limitSteps(ctx) {
     assert.deepEqual(bad, [], `20: answers other than 200: ${bad.join(", ")}`);
     const got = await topicMessages(kafka, t, 200);
     assert.equal(new Set(got.map((m) => JSON.parse(m.value.toString()).n)).size, 200);
+    assert.equal(sends, 200, `20: ${sends} produce calls for 200 one-record requests`);
     console.log(`20 ok: 200 concurrent one-record requests to Kafka → 200/200 in ${ms} ms with ${sends} produce calls; 200 records in the topic`);
   }
 
@@ -166,7 +176,8 @@ export async function limitSteps(ctx) {
     const seen = new Set(got.map((m) => m.value.toString()));
     const missing = bodies.flatMap((lines) => lines.filter((l) => !seen.has(l))).length;
     assert.equal(missing, 0, `21: ${missing} record(s) answered 200 are not in the topic`);
-    console.log(`21 ok: 32 concurrent 1 MiB bodies (${total} records) to Kafka → 32 x 200 in ${ms} ms with ${sends} produce calls; all ${total} records in the topic (${got.length - total} extra copies)`);
+    assert.equal(got.length, total, `21: ${got.length - total} extra copies`);
+    console.log(`21 ok: 32 concurrent 1 MiB bodies (${total} records) to Kafka → 32 x 200 in ${ms} ms with ${sends} produce calls; all ${total} records in the topic, no copies`);
   }
 
   if (steps.includes(22)) {
@@ -194,5 +205,47 @@ export async function limitSteps(ctx) {
     assert.equal(ids.length, n, `22: ${ids.length - n} record(s) stored twice`);
     assert.ok(!(failed > 0), `22: ${failed} failed poll(s)`);
     console.log(`22 ok: a ${body.length}-byte response (${n} records) polled into Kafka in slices of 1000 with PUBLISH_TIMEOUT_MS=1000: every record once, no failed poll, the API polled again ${ms} ms after the first poll`);
+  }
+
+  if (steps.includes(23)) {
+    const t = await topic(23, 1, [{ name: "max.message.bytes", value: "200000" }]);
+    const c = connector({ KAFKA_BROKERS: brokers, OUTPUT_TOPIC: t, WEBHOOK_TOKEN: TOKEN });
+    await c.ready();
+    const line = (k, i) => `{"req":${k},"seq":${i},"pad":"${"y".repeat(60)}"}`;
+    const body = (k) => Array.from({ length: 8000 }, (_, i) => line(k, i));
+    const first = await post(`${c.url}/`, ndjson(body(1)), { ...auth, ...nd });
+    const lowerings = () => c.log().split("\n").filter((l) => /is below KAFKA_BATCH_BYTES/.test(l));
+    const afterFirst = lowerings().length;
+    const second = await post(`${c.url}/`, ndjson(body(2)), { ...auth, ...nd });
+    const oversized = await post(`${c.url}/`, ndjson([line(3, 0), JSON.stringify({ pad: "z".repeat(300000) }), line(3, 2)]), { ...auth, ...nd });
+    await c.stop();
+    assert.equal(first.status, 200, `23: answered ${first.status}: ${first.body}`);
+    assert.equal(second.status, 200);
+    assert.ok(afterFirst >= 1, "23: the lowering was not logged");
+    assert.equal(new Set(lowerings()).size, lowerings().length, "23: the same lowering was logged twice");
+    assert.equal(lowerings().length, afterFirst, "23: the second request lowered the batch size again");
+    assert.equal(oversized.status, 422);
+    assert.deepEqual(JSON.parse(oversized.body).records, [1]);
+    const got = await topicMessages(kafka, t, 16000, { ms: 120000 });
+    const pairs = new Set(got.map((m) => m.value.toString()).filter((v) => v.startsWith('{"req":1') || v.startsWith('{"req":2')));
+    assert.equal(pairs.size, 16000, `23: ${16000 - pairs.size} record(s) of the two bodies missing`);
+    console.log(`23 ok: topic with max.message.bytes 200000: two 8000-record bodies → 200, all 16000 records there (${got.length} messages in the topic); ${afterFirst} lowering line(s) during the first body, none after; a 300 kB record → 422 records [1]: ${lowerings()[0].replace(/^\[[^\]]*\] /, "")}`);
+  }
+
+  if (steps.includes(24)) {
+    const s = await stream(24, [], { max_msg_size: 1000 });
+    const c = connector({ ...natsBase, STREAM_NAME: s.name, NATS_SUBJECT: s.subject, WEBHOOK_TOKEN: TOKEN });
+    await c.ready();
+    const rec = JSON.stringify({ pad: "x".repeat(2000) });
+    const before = await post(`${c.url}/`, rec, { ...auth, "content-type": "application/json" });
+    const info = await jsm.streams.info(s.name);
+    await jsm.streams.update(s.name, { ...info.config, max_msg_size: 5000 });
+    await sleep(1100); // the stream is read again at most once a second
+    const after = await post(`${c.url}/`, rec, { ...auth, "content-type": "application/json" });
+    await c.stop();
+    assert.equal(before.status, 422);
+    assert.equal(after.status, 200, `24: answered ${after.status} after the limit was raised: ${after.body}`);
+    assert.equal(await streamCount(jsm, s.name), 1);
+    console.log("24 ok: a 2 KB record → 422 with max_msg_size 1000; the stream's limit raised to 5000 while the connector runs → the same record 200, stored once");
   }
 }

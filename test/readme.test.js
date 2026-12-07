@@ -32,3 +32,20 @@ test("README configuration table defaults = src/config.js defaults", () => {
   assert.deepEqual(wrong, []);
 });
 
+// Every upper bound the code enforces is in the table: the number for int() settings, 24h for the day-long durations.
+test("README configuration table states every upper bound of src/config.js", () => {
+  const code = readFileSync(new URL("../src/config.js", import.meta.url), "utf8");
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const rows = Object.fromEntries([...readme.matchAll(/^\| `([A-Z][A-Z0-9_]+)` \|(.*)$/gm)].map((m) => [m[1], m[2]]));
+  const named = { HOUR_MS: "3600000" };
+  const missing = [];
+  for (const [, name, max] of code.matchAll(/\bint\(env, "([A-Z_]+)", [^,]+, [^,]+, ([A-Z_0-9]+)\)/g)) {
+    const value = named[max] ?? max;
+    if (!(rows[name] || "").includes(`\`${value}\``)) missing.push(`${name} <= ${value}`);
+  }
+  for (const [, name] of code.matchAll(/\bduration\(env, "([A-Z_]+)", [^)]*DAY_MS\)/g)) {
+    if (!(rows[name] || "").includes("`24h`")) missing.push(`${name} <= 24h`);
+  }
+  assert.deepEqual(missing, []);
+});
+
